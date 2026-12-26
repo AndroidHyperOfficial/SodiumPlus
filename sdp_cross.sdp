@@ -77,10 +77,10 @@ fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
     ByteBuf pool=ByteBuf_new(2048); ByteBuf sdata=ByteBuf_new(2048); int64_t offs[20];
     char* strs[20];
     strs[0]="hasCode"; strs[1]="name"; strs[2]="value"; strs[3]="exported";
-    strs[4]="http://schemas." "https://android.com";
+    strs[4]="http://schemas.android.com/apk/res/android";
     strs[5]="android"; strs[6]="manifest"; strs[7]="package"; strs[8]=pkg;
     strs[9]="application"; strs[10]="activity"; strs[11]="android.app.NativeActivity";
-    strs[12]="meta-data"; strs[13]="android.app.lib_name"; strs[14]="jppmain";
+    strs[12]="meta-data"; strs[13]="android.app.lib_name"; strs[14]="sdpmain";
     strs[15]="intent-filter"; strs[16]="action"; strs[17]="android.intent.action.MAIN";
     strs[18]="category"; strs[19]="android.intent.category.LAUNCHER";
     for (int64_t i=0;i<20;i++) { offs[i]=sdata.len; axml_str(&sdata,strs[i]); }
@@ -108,7 +108,7 @@ fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
     ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,2); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
     ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,11); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,11);
     ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,0x12000008); ByteBuf_u32_le(&nd,-1);
-    // <meta-data android:name="android.app.lib_name" android:value="jppmain" />
+    // <meta-data android:name="android.app.lib_name" android:value="sdpmain" />
     axml_hdr(&nd,0x0102,16,76); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,12);
     ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,2); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
     ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,13); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,13);
@@ -149,9 +149,9 @@ fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
     fseek(sf,0,SEEK_END); long ssz=ftell(sf); fseek(sf,0,SEEK_SET);
     uint8_t* sbytes=(uint8_t*)malloc((size_t)ssz); fread(sbytes,1,(size_t)ssz,sf); fclose(sf); remove(tmp_so);
 
-    ByteBuf axml = build_min_axml_manifest("com.javapp.nativeapp");
+    ByteBuf axml = build_min_axml_manifest("com.sodiumplus.nativeapp");
     ByteBuf apk = ByteBuf_new((int64_t)ssz + axml.len + 1024);
-    char* names[2]; names[0]="AndroidManifest.xml"; names[1]="lib/arm64-v8a/libjppmain.so";
+    char* names[2]; names[0]="AndroidManifest.xml"; names[1]="lib/arm64-v8a/libsdpmain.so";
     uint8_t* ptrs[2]; ptrs[0]=axml.data; ptrs[1]=sbytes;
     int64_t lens[2]; lens[0]=axml.len; lens[1]=(int64_t)ssz; int64_t crcs[2]; int64_t lfh_offs[2];
 
@@ -180,7 +180,7 @@ fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
     // Auto-sign APK v1/v2 if apksigner + keytool exist in Termux
     if (system("command -v apksigner >/dev/null 2>&1") == 0) {
         char scmd[1024];
-        snprintf(scmd, 1024, "KS=\"$HOME/.sdp_debug.jks\"; if [ ! -f \"$KS\" ] && command -v keytool >/dev/null 2>&1; then keytool -genkey -v -keystore \"$KS\" -storepass android -alias sodiumplus -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=JavaPP,O=AndroidHyper,C=IQ\" >/dev/null 2>&1; fi; if [ -f \"$KS\" ]; then apksigner sign --ks \"$KS\" --ks-pass pass:android --key-pass pass:android \"%s\" && echo \"[apk] signed v1/v2 with $KS\"; fi", out_apk);
+        snprintf(scmd, 1024, "KS=\"$HOME/.sdp_debug.jks\"; if [ ! -f \"$KS\" ] && command -v keytool >/dev/null 2>&1; then keytool -genkey -v -keystore \"$KS\" -storepass android -alias sodiumplus -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=SodiumPlus,O=AndroidHyper,C=IQ\" >/dev/null 2>&1; fi; if [ -f \"$KS\" ]; then apksigner sign --ks \"$KS\" --ks-pass pass:android --key-pass pass:android \"%s\" && echo \"[apk] signed v1/v2 with $KS\"; fi", out_apk);
         system(scmd);
     } else {
         printf("[apk] zipaligned unsigned .apk ready. To sign on Termux: pkg install -y apksigner openjdk-17\n");

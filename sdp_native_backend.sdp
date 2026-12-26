@@ -119,18 +119,18 @@ struct NatTok { kind: int64_t, text: char[128], ival: int64_t, line: int64_t, }
 struct NatVal { is_const: int64_t, cval: int64_t, }
 struct NatComp {
     toks: NatTok*, cnt: int64_t, pos: int64_t, is_arm: bool, is_armv6: bool, is_win64: bool, code: ByteBuf, rodata: ByteBuf,
-    str_patch_off: int64_t[1024], str_patch_end: int64_t[1024], str_ro_off: int64_t[1024], str_cnt: int64_t,
-    fn_names: char[256][64], fn_offs: int64_t[256], fn_cnt: int64_t,
-    call_patch_off: int64_t[4096], call_target_fn: char[4096][64], call_cnt: int64_t,
+    str_patch_off: int64_t[4096], str_patch_end: int64_t[4096], str_ro_off: int64_t[4096], str_cnt: int64_t,
+    fn_names: char[1024][64], fn_offs: int64_t[1024], fn_cnt: int64_t,
+    call_patch_off: int64_t[16384], call_target_fn: char[16384][64], call_cnt: int64_t,
     loc_names: char[256][64], loc_is_str: int64_t[256], loc_cnt: int64_t,
-    ret_patches: int64_t[64], ret_cnt: int64_t, defer_pos: int64_t[16], defer_cnt: int64_t,
+    ret_patches: int64_t[256], ret_cnt: int64_t, defer_pos: int64_t[64], defer_cnt: int64_t,
     win_iat_off: int64_t[128], win_iat_slot: int64_t[128], win_iat_cnt: int64_t,
     print_i64_off: int64_t, print_str_off: int64_t,
 }
 
 fn nat_tokenize(src: char*, toks: NatTok*) -> int64_t {
     int64_t p = 0; int64_t n = 0; int64_t line = 1;
-    while (src[p] && n < 65530) {
+    while (src[p] && n < 131060) {
         unsigned char c = (unsigned char)src[p];
         if (c == ' ' || c == '\t' || c == '\r') { p++; continue; }
         if (c == '\n') { line++; p++; continue; }
@@ -203,7 +203,7 @@ fn nat_tokenize(src: char*, toks: NatTok*) -> int64_t {
 fn nc_is(nc: NatComp*, s: char*) -> bool { if(nc->pos>=nc->cnt)return false; NatTok* t=&nc->toks[nc->pos]; if(t->kind==3)return false; char* x=t->text; if(x[0]!=s[0])return false; if(s[1]==0)return x[1]==0; if(x[1]!=s[1])return false; if(s[2]==0)return x[2]==0; return strcmp(x,s)==0; }
 fn nc_eat(nc: NatComp*, s: char*) -> bool { if (nc_is(nc,s)) { nc->pos++; return true; } return false; }
 fn nc_find_loc(nc: NatComp*, name: char*) -> int64_t { for(int64_t i=nc->loc_cnt-1;i>=0;i--) if(strcmp(nc->loc_names[i],name)==0) return i; return -1; }
-fn nc_add_loc(nc: NatComp*, name: char*) -> int64_t { int64_t ex=nc_find_loc(nc,name); if(ex>=0)return ex; int64_t idx=nc->loc_cnt++; strncpy(nc->loc_names[idx],name,63); nc->loc_is_str[idx]=0; return idx; }
+fn nc_add_loc(nc: NatComp*, name: char*) -> int64_t { int64_t ex=nc_find_loc(nc,name); if(ex>=0)return ex; if(nc->loc_cnt>=255){fprintf(stderr,"error: too many locals in function\n");return 254;} int64_t idx=nc->loc_cnt++; strncpy(nc->loc_names[idx],name,63); nc->loc_is_str[idx]=0; return idx; }
 fn nc_emit_load_loc(nc: NatComp*, dst: int64_t, idx: int64_t) {
     if (nc->is_arm) { if(idx<7) a64_mov_rr(&nc->code,dst,19+idx); else a64_ldr(&nc->code,dst,29,80+(idx-7)*8); }
     else { if(idx==0)x64_mov_rr(&nc->code,dst,3); else if(idx==1)x64_mov_rr(&nc->code,dst,13); else x64_mov_r_mem(&nc->code,dst,5,-(24+(idx-2)*8)); }
@@ -911,7 +911,7 @@ fn nat_try_rot_while(nc: NatComp*) -> bool {
                 if (b_const) a64_mov_imm64(b, 2, lim_c); else { nc_emit_load_loc(nc, 2, bv); if (is_le) a64_add_imm(b, 2, 2, 1); }
                 a64_sub_rrr(b, 1, 2, 0); a64_cmp_imm(b, 1, 0); int64_t sk = b->len; a64_b_cond(b, 13, 0);
                 int64_t top = b->len; nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc);
-                a64_insn(b, (int64_t)0xF1000421); a64_b_cond(b, 1, top - b->len);
+                a64_sub_imm(b, 1, 1, 1); a64_insn(b, (int64_t)(0xB5000000u | (((uint32_t)((top - b->len) / 4) & 0x7FFFFu) << 5) | 1u));
                 if (b_const) a64_mov_imm64(b, 2, lim_c); else { nc_emit_load_loc(nc, 2, bv); if (is_le) a64_add_imm(b, 2, 2, 1); }
                 nc_emit_store_loc(nc, iv, 2); nc_patch_jump(nc, sk, b->len);
             } else {
@@ -934,6 +934,43 @@ fn nat_try_rot_while(nc: NatComp*) -> bool {
     return false;
 }
 
+fn a64_csel(b: ByteBuf*, rd: int64_t, rn: int64_t, rm: int64_t, cond: int64_t) {
+    a64_insn(b, (int64_t)(0x9A800000u | ((uint32_t)(rm&31)<<16) | ((uint32_t)(cond&15)<<12) | ((uint32_t)(rn&31)<<5) | (uint32_t)(rd&31)));
+}
+fn x64_cmov_rr(b: ByteBuf*, dst: int64_t, src: int64_t, cc: int64_t) {
+    x64_rex(b, 1, dst>>3, 0, src>>3); ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x40+(cc&0xF)); x64_modrm(b, 3, dst, src);
+}
+fn nc_x64_peep(nc: NatComp*) {
+    if (nc->is_arm || nc->code.len < 6) return;
+    int64_t l = nc->code.len; uint8_t* d = nc->code.data;
+    if (d[l-5]==0x89 && d[l-2]==0x89 && (d[l-4]&0xC0)==0xC0 && (d[l-1]&0xC0)==0xC0) {
+        int d1=(d[l-4]&7)|((d[l-6]&1)<<3), s1=((d[l-4]>>3)&7)|((d[l-6]&4)<<1);
+        int d2=(d[l-1]&7)|((d[l-3]&1)<<3), s2=((d[l-1]>>3)&7)|((d[l-3]&4)<<1);
+        if (d1==s2 && s1==d2) nc->code.len = l - 3;
+    }
+}
+fn nat_try_cond_mov(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+9>=nc->cnt || nc->toks[p].kind!=1) return false;
+    int64_t rx=nat_pin_reg(nc, nc_find_loc(nc, nc->toks[p].text)); if (rx<0) return false;
+    if (nc->toks[p+3].text[0]!=123 || strcmp(nc->toks[p+4].text,nc->toks[p].text)!=0 || strcmp(nc->toks[p+5].text,"=")!=0 || strcmp(nc->toks[p+7].text,";")!=0 || nc->toks[p+8].text[0]!=125) return false;
+    if (p+9<nc->cnt && strcmp(nc->toks[p+9].text,"else")==0) return false;
+    char* op=nc->toks[p+1].text; int64_t ac=-1, xc=-1;
+    if(!strcmp(op,"==")){ac=0;xc=4;}else if(!strcmp(op,"!=")){ac=1;xc=5;}else if(!strcmp(op,"<")){ac=11;xc=12;}else if(!strcmp(op,"<=")){ac=13;xc=14;}else if(!strcmp(op,">")){ac=12;xc=15;}else if(!strcmp(op,">=")){ac=10;xc=13;}
+    if (ac<0) return false;
+    if (nc->toks[p+2].kind==1 && nc->toks[p+6].kind==1 && !strcmp(nc->toks[p+2].text,nc->toks[p+6].text)) {
+        int64_t ry=nat_pin_reg(nc, nc_find_loc(nc, nc->toks[p+2].text)); if (ry<0) return false;
+        if (nc->is_arm) { a64_cmp_rr(&nc->code,rx,ry); a64_csel(&nc->code,rx,ry,rx,ac); }
+        else { x64_cmp_rr(&nc->code,rx,ry); x64_cmov_rr(&nc->code,rx,ry,xc); }
+        nc->pos=p+9; return true;
+    }
+    if (nc->toks[p+2].kind==2 && nc->toks[p+6].kind==2 && nc->toks[p+2].ival==nc->toks[p+6].ival) {
+        int64_t im=nc->toks[p+2].ival;
+        if (nc->is_arm) { a64_mov_imm64(&nc->code,1,im); a64_cmp_rr(&nc->code,rx,1); a64_csel(&nc->code,rx,1,rx,ac); }
+        else { x64_mov_r_imm64(&nc->code,1,im); x64_cmp_rr(&nc->code,rx,1); x64_cmov_rr(&nc->code,rx,1,xc); }
+        nc->pos=p+9; return true;
+    }
+    return false;
+}
 fn nc_parse_stmt(nc: NatComp*) {
     if (nat_try_turbo_while(nc, nc->is_arm)) return;
     if (nat_try_rot_while(nc)) return;
@@ -976,6 +1013,7 @@ fn nc_parse_stmt(nc: NatComp*) {
         nc->ret_patches[nc->ret_cnt++]=nc->is_arm?nc->code.len:x64_jmp_rel32(&nc->code); if (nc->is_arm) a64_b(&nc->code,0); nc_eat(nc,";"); return;
     }
     if (nc_eat(nc,"if")) {
+        if (nat_try_cond_mov(nc)) return;
         int64_t fj=nc_cond_jf(nc); nc_parse_block(nc);
         if (nc_eat(nc,"else")) { int64_t ej=nc->is_arm?nc->code.len:x64_jmp_rel32(&nc->code); if(nc->is_arm)a64_b(&nc->code,0); nc_patch_jump(nc,fj,nc->code.len); nc_parse_stmt(nc); nc_patch_jump(nc,ej,nc->code.len); }
         else nc_patch_jump(nc,fj,nc->code.len); return;
@@ -1007,7 +1045,7 @@ fn nc_parse_stmt(nc: NatComp*) {
     }
     if (nc->toks[nc->pos].kind==1 && strcmp(nc->toks[nc->pos+1].text,"=")==0) {
         char vname[64]; strncpy(vname,nc->toks[nc->pos].text,63); nc->pos+=2;
-        NatVal v=nc_parse_expr(nc); nc_emit_materialize(nc,v,0); int64_t idx=nc_find_loc(nc,vname); if(idx>=0) nc_emit_store_loc(nc,idx,0);
+        NatVal v=nc_parse_expr(nc); nc_emit_materialize(nc,v,0); int64_t idx=nc_find_loc(nc,vname); if(idx>=0) { nc_emit_store_loc(nc,idx,0); nc_x64_peep(nc); }
         nc_eat(nc,";"); return;
     }
     nc_parse_expr(nc); nc_eat(nc,";");
@@ -1096,12 +1134,107 @@ fn nc_emit_fn_epilogue(nc: NatComp*) {
     else { x64_add_r_imm32(&nc->code,4,512); x64_pop(&nc->code,13); x64_pop(&nc->code,3); x64_pop(&nc->code,5); x64_ret(&nc->code); }
 }
 
+
+static char g_nat_imp_seen[64][128];
+static int g_nat_imp_cnt = 0;
+static char* g_nat_imp_buf = 0;
+static size_t g_nat_imp_len = 0;
+static size_t g_nat_imp_cap = 0;
+
+static void nat_imp_push(const char* data, size_t n) {
+    if (g_nat_imp_len + n + 2 > g_nat_imp_cap) {
+        size_t nc = (g_nat_imp_cap + n + 65536) * 2;
+        char* nb = (char*)realloc(g_nat_imp_buf, nc);
+        if (!nb) return;
+        g_nat_imp_buf = nb;
+        g_nat_imp_cap = nc;
+    }
+    memcpy(g_nat_imp_buf + g_nat_imp_len, data, n);
+    g_nat_imp_len += n;
+}
+
+static bool nat_imp_seen(const char* path) {
+    for (int i = 0; i < g_nat_imp_cnt; i++) {
+        if (strcmp(g_nat_imp_seen[i], path) == 0) return true;
+    }
+    return false;
+}
+
+static void nat_append_file(const char* path, const char* base_dir) {
+    if (!path || g_nat_imp_cnt >= 64 || nat_imp_seen(path)) return;
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    strncpy(g_nat_imp_seen[g_nat_imp_cnt++], path, 127);
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return; }
+    char* src = (char*)malloc((size_t)sz + 1);
+    if (!src) { fclose(f); return; }
+    size_t got = fread(src, 1, (size_t)sz, f);
+    src[got] = '\0';
+    fclose(f);
+
+    char* p = src;
+    while (*p) {
+        char* nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
+        char* t = p;
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncmp(t, "import ", 7) == 0) {
+            char mod[128]; size_t mk = 0;
+            char* q = t + 7;
+            while (*q == ' ' || *q == '\t') q++;
+            while (mk < 120 && (((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_'))) {
+                mod[mk++] = *q++;
+            }
+            mod[mk] = '\0';
+            if (mk > 0) {
+                char mp1[512]; char mp2[512];
+                snprintf(mp1, sizeof(mp1), "%s/%s.sdp", base_dir, mod);
+                snprintf(mp2, sizeof(mp2), "%s.sdp", mod);
+                FILE* tf = fopen(mp1, "rb");
+                if (tf) { fclose(tf); nat_append_file(mp1, base_dir); p += llen; continue; }
+                tf = fopen(mp2, "rb");
+                if (tf) { fclose(tf); nat_append_file(mp2, "."); p += llen; continue; }
+            }
+        }
+        nat_imp_push(p, llen);
+        p += llen;
+    }
+    nat_imp_push("\n", 1);
+    free(src);
+}
+
+fn nat_load_with_imports(src_path: char*) -> char* {
+    if (!src_path) return 0;
+    char base_dir[512];
+    const char* sl = strrchr(src_path, '/');
+    if (sl) {
+        size_t dl = (size_t)(sl - src_path);
+        if (dl >= sizeof(base_dir)) dl = sizeof(base_dir) - 1;
+        memcpy(base_dir, src_path, dl);
+        base_dir[dl] = '\0';
+    } else {
+        strcpy(base_dir, ".");
+    }
+    g_nat_imp_cnt = 0;
+    g_nat_imp_len = 0;
+    if (!g_nat_imp_buf) {
+        g_nat_imp_cap = 262144;
+        g_nat_imp_buf = (char*)malloc(g_nat_imp_cap);
+        if (!g_nat_imp_buf) return 0;
+    }
+    nat_append_file(src_path, base_dir);
+    if (g_nat_imp_len == 0) return 0;
+    g_nat_imp_buf[g_nat_imp_len] = '\0';
+    return strdup(g_nat_imp_buf);
+}
+
 bool native_compile_arm32_ex(char* src_path, char* out_path, bool is_armv6);
 bool native_compile_arm32(char* src_path, char* out_path);
 bool rv_compile_file(char* src_path, char* out_path, bool is_64);
 fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bool, out_code: ByteBuf*, out_iat_off: int64_t*, out_iat_slot: int64_t*, out_iat_cnt: int64_t*) -> bool {
-    FILE* f=fopen(src_path,"rb"); if (!f) return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    char* src=(char*)malloc((size_t)sz+1); fread(src,1,(size_t)sz,f); src[sz]='\0'; fclose(f);
+    char* src = nat_load_with_imports(src_path);
+    if (!src) return false;
     bool is_arm32=(!is_win64&&(strcmp(arch,"armv7")==0||strcmp(arch,"arm")==0||strcmp(arch,"armv7l")==0||strcmp(arch,"armv8l")==0));
 #if defined(__arm__)
     if(!is_win64&&strcmp(arch,"native")==0)is_arm32=true;
@@ -1115,7 +1248,7 @@ fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bo
     if (!is_win64 && strcmp(arch,"native")==0) is_arm=true;
 #endif
     static NatComp g_nat_nc; static bool g_nat_init=false;
-    if(!g_nat_init){g_nat_nc.toks=(NatTok*)malloc(65536*sizeof(NatTok));g_nat_nc.code=ByteBuf_new(262144);g_nat_nc.rodata=ByteBuf_new(65536);g_nat_init=true;}
+    if(!g_nat_init){g_nat_nc.toks=(NatTok*)malloc(131072*sizeof(NatTok));g_nat_nc.code=ByteBuf_new(262144);g_nat_nc.rodata=ByteBuf_new(65536);g_nat_init=true;}
     NatComp* nc=&g_nat_nc; nc->pos=0; nc->cnt=0; nc->str_cnt=0; nc->fn_cnt=0; nc->call_cnt=0; nc->loc_cnt=0; nc->ret_cnt=0; nc->defer_cnt=0; nc->win_iat_cnt=0; nc->code.len=0; nc->rodata.len=0;
     struct timespec _sp_t0; clock_gettime(CLOCK_MONOTONIC, &_sp_t0);
     nc->cnt=nat_tokenize(src,nc->toks); nc->is_arm=is_arm; nc->is_win64=is_win64;
@@ -1162,7 +1295,8 @@ fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bo
         }
     }
     for (int64_t c=0;c<nc->call_cnt;c++) {
-        int64_t toff=0; for(int64_t fi=0;fi<nc->fn_cnt;fi++) if(strcmp(nc->fn_names[fi],nc->call_target_fn[c])==0){toff=nc->fn_offs[fi];break;}
+        int64_t toff=-1; for(int64_t fi=0;fi<nc->fn_cnt;fi++) if(strcmp(nc->fn_names[fi],nc->call_target_fn[c])==0){toff=nc->fn_offs[fi];break;}
+        if (toff < 0) { fprintf(stderr, "error: undefined function '%s'\n", nc->call_target_fn[c]); free(src); return false; }
         int64_t poff=nc->call_patch_off[c];
         if (is_arm) ByteBuf_patch_u32_le(&nc->code,poff,(int64_t)((uint32_t)0x94000000|((uint32_t)((toff-poff)/4)&(uint32_t)0x03FFFFFF)));
         else ByteBuf_patch_u32_le(&nc->code,poff,toff-(poff+4));
@@ -1173,7 +1307,7 @@ fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bo
         if (is_arm) { int64_t ioff=nc->str_patch_off[i]; int64_t reg=nc->str_patch_end[i]; int64_t rel=target-ioff; ByteBuf_patch_u32_le(&nc->code,ioff,(int64_t)0x10000000|((rel&3)<<29)|(((rel>>2)&0x7FFFF)<<5)|(reg&31)); }
         else ByteBuf_patch_u32_le(&nc->code,nc->str_patch_off[i],target-nc->str_patch_end[i]);
     }
-    fprintf(stderr, "[native stats] toks=%lld fns=%lld calls=%lld strs=%lld code=%lldB\n", (long long)nc->cnt, (long long)nc->fn_cnt, (long long)nc->call_cnt, (long long)nc->str_cnt, (long long)nc->code.len);
+    if (getenv("SDP_TIMING")) fprintf(stderr, "[native stats] toks=%lld fns=%lld calls=%lld strs=%lld code=%lldB\n", (long long)nc->cnt, (long long)nc->fn_cnt, (long long)nc->call_cnt, (long long)nc->str_cnt, (long long)nc->code.len);
     bool res=true;
     struct timespec _sp_t1; clock_gettime(CLOCK_MONOTONIC, &_sp_t1);
     if(getenv("SDP_TIMING")) fprintf(stderr,"[sdp-sp] %s compile=%lld us code=%lldB\n",is_arm?"arm64":"x86_64",(long long)((_sp_t1.tv_sec-_sp_t0.tv_sec)*1000000LL+(_sp_t1.tv_nsec-_sp_t0.tv_nsec)/1000LL),(long long)nc->code.len);

@@ -1,4 +1,4 @@
-// 32-bit x86 (i386, Linux cdecl) Turbo NativeVM JIT Backend (arch_id = 4)
+// 32-bit x86 (i386, Linux cdecl) x86 NativeVM JIT Backend (arch_id = 4)
 // Direct reg ALU (ebx/esi/edi), imm8 ops, fused CMP+BR (0x36..0x38), affine-8x & O(1) Gauss.
 fn x32_pr(vr: int64_t) -> int64_t {
     if (vr == 0) return 3; // ebx

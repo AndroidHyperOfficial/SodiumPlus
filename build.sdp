@@ -1,9 +1,8 @@
 import sdp_std;
 import sdp_native_backend;
 import sdp_arm32;
+import sdp_riscv;
 import nativevm;
-import jpr_engine;
-import sdp_se;
 import sdp_x86;
 import sdp_ppc64;
 

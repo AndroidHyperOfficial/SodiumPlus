@@ -2,13 +2,9 @@
 import sdp_std;
 import sdp_native_backend;
 import sdp_arm32;
+import sdp_riscv;
 import nativevm;
-import jpr_engine;
-import sdp_se_full;
-import sdp_se_all;
-import se_catalog_loader;
 import nativevm_turbo;
-import sdp_se;
 import sdp_x86;
 import sdp_ppc64;
 import sdp_cross;
@@ -126,12 +122,12 @@ static double pb_bench_bin(char* a0, char* a1, char* a2, int reps, bool parse_se
     return best;
 }
 
-// --- NativeVM in-process JIT benchmark (LCG 5M + SUM 5M) ---
+// --- NativeVM in-process JIT benchmark (LCG 2.5M + SUM 2.5M) ---
 static void pb_run_nvm(PbRow* r) {
-    strcpy(r->name, "sodiumplus NativeVM"); printf("[pb] benchmarking sodiumplus NativeVM...\n"); r->ok = true;
+    strcpy(r->name, "SodiumPlus"); printf("[pb] benchmarking SodiumPlus...\n"); r->ok = true;
     int64_t total_jit_bytes = 0; double jit_cmp_ms = 0.0;
 
-    // 1. LCG 5M
+    // 1. LCG 2.5M
     int64_t c_lcg[24];
     c_lcg[0]=nvm_asbx(3,0,1); c_lcg[1]=nvm_asbx(3,1,0);
     c_lcg[2]=nvm_asbx(3,3,5000); c_lcg[3]=nvm_asbx(3,4,1000); c_lcg[4]=nvm_abc(0x12,3,3,4);
@@ -146,7 +142,7 @@ static void pb_run_nvm(PbRow* r) {
     t0=pb_now_ns(); nvm_run(&p1); t1=pb_now_ns();
     r->lcg_ms = (double)(t1-t0)/1000000.0;
 
-    // 2. SUM 5M
+    // 2. SUM 2.5M
     int64_t c_sum[16];
     c_sum[0]=nvm_asbx(3,0,0); c_sum[1]=nvm_asbx(3,1,1);
     c_sum[2]=nvm_asbx(3,3,5000); c_sum[3]=nvm_asbx(3,4,1000); c_sum[4]=nvm_abc(0x12,3,3,4); c_sum[5]=nvm_asbx(0x14,3,1);
@@ -156,7 +152,7 @@ static void pb_run_nvm(PbRow* r) {
     t0=pb_now_ns(); nvm_jit_compile(&p2); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p2.jit_len;
     t0=pb_now_ns(); nvm_run(&p2); t1=pb_now_ns(); r->sum_ms = (double)(t1-t0)/1000000.0;
 
-    // 3. XORSHIFT 5M
+    // 3. XS 2.5M
     int64_t c_xs[24];
     c_xs[0]=nvm_asbx(3,0,12345); c_xs[1]=nvm_asbx(3,4,10000); c_xs[2]=nvm_abc(0x12,0,0,4); c_xs[3]=nvm_asbx(0x14,0,6789);
     c_xs[4]=nvm_asbx(3,1,0); c_xs[5]=nvm_asbx(3,3,5000); c_xs[6]=nvm_asbx(3,4,1000); c_xs[7]=nvm_abc(0x12,3,3,4);
@@ -204,7 +200,7 @@ static void pb_run_nvm(PbRow* r) {
     printf("[pb] NativeVM Sieve250k verified: primes=%lld jit=%lldB\n", (long long)sv_primes, (long long)p5.jit_len);
     free(smem);
 
-    // 6. HASH 5M
+    // 6. HASH 2.5M
     int64_t c_h[12];
     c_h[0]=nvm_abc(0x20,2,1,3); c_h[1]=nvm_asbx(0x31,2,1); c_h[2]=nvm_asbx(0x30,0,6);
     c_h[3]=nvm_abc(2,2,1,0); c_h[4]=nvm_asbx(0x1F,2,255); c_h[5]=nvm_abc(0x18,0,0,2);
@@ -223,7 +219,7 @@ static void pb_run_nvm(PbRow* r) {
 static void pb_write_sources(const char* d) {
     char p[256]; FILE* f;
 
-    // 1. sodiumplus Native sources (6 workloads)
+    // 1. SodiumPlus sources (6 workloads)
     snprintf(p, 256, "%s/w_lcg.sdp", d); f = fopen(p, "w");
     fputs("fn main() -> int \173\n  let mut x = 1; let mut i = 0;\n  while i < 2500000 \173 x = (x * 1664525) + 1013904223; i = i + 1; \175\n  say x; return 0;\n\175\n", f); fclose(f);
 
@@ -343,8 +339,8 @@ fn main(argc: int, argv: char**) -> int {
 
     // 1. sodiumplus NativeVM (Single unified compiler!)
     {
-        PbRow* r = &rows[n_rows++]; strcpy(r->name, "sodiumplus NativeVM");
-        printf("[pb] benchmarking sodiumplus NativeVM...\n");
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "SodiumPlus");
+        printf("[pb] benchmarking SodiumPlus...\n");
         double csum = 0.0; int64_t bsz = 0; double ms[6];
         for (int w = 0; w < 6; w++) {
             char sp[256]; char bp[256];
@@ -466,10 +462,10 @@ fn main(argc: int, argv: char**) -> int {
     }
 
     printf("\n==============================================================================================================\n");
-    printf("  PROGRAMBENCH 1.0 (written in SodiumPlus) | 6 Aggressive Workloads (N=5M/250k/5M/Fib32) | Format: 0,0 ms (0,0x vs #1)\n");
+    printf("  ProgramBench (SodiumPlus 2.0) | 6 Workloads (N=2.5M/250k/2.5M/Fib32) | Format: 0,0 ms (0,0x vs #1)\n");
     printf("==============================================================================================================\n");
     printf("%-13s | %-10s | %-8s | %-14s | %-14s | %-14s | %-14s\n",
-           "Runtime", "Compile", "Size", "LCG 5M", "SUM 5M", "XORSHIFT 5M", "FIB 32");
+           "Runtime", "Compile", "Size", "LCG 2.5M", "SUM 2.5M", "XS 2.5M", "FIB 32");
     printf("--------------+------------+----------+----------------+----------------+----------------+----------------\n");
     for (int i = 0; i < n_rows; i++) {
         PbRow* r = &rows[i];
@@ -490,7 +486,7 @@ fn main(argc: int, argv: char**) -> int {
     }
     printf("--------------+------------+----------+----------------+----------------+----------------+----------------\n");
     printf("%-13s | %-17s | %-17s | %-17s | %-17s | %-12s\n",
-           "Runtime", "SIEVE 250k", "HASH 5M", "TOTAL 6-SUITE", "CMP RATIO", "SIZE RATIO");
+           "Runtime", "SIEVE 250k", "HASH 2.5M", "TOTAL 6-SUITE", "CMP RATIO", "SIZE RATIO");
     printf("--------------+---------------+-------------------+-------------------+-------------------+-------------\n");
     for (int i = 0; i < n_rows; i++) {
         PbRow* r = &rows[i];

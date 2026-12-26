@@ -25,7 +25,6 @@ static int64_t nvm_turbo_slowop(int64_t* regs, int64_t ins, NvmRtCtx* rt) {
         int64_t cpi=(ins>>16)&0xFFFF; bool is_st=(op==0x63);
         char* cls=""; char* mn=""; char* md=""; cp_method_info(rt->prog->cp,cpi,&cls,&mn,&md);
         int64_t arg0=is_st?a:(a+1);
-        if(jpr_try_invoke(cls,mn,regs,a,arg0,rt->heap)) return 0;
         nvm_shim_invoke(rt->prog->cp,cpi,regs,a,is_st,rt->heap,rt->jctx);
         return 0;
     }

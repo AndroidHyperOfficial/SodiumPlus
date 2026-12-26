@@ -1,28 +1,25 @@
-# Build and temporary artifacts
-jpp_new
-jpp_s3
+# Compiled binaries
+sodiumplus
+sodiumplus_new
+sodiumplus_bootstrap
+sodiumplus_stage3
 programbench
-*.o
-*.so
-*.a
-*.tmp
+sdp_pure
 build/
+.pb_work/
+build_tmp/
+deps/
 
-# Benchmark and diagnostic scratch dirs
-.pb_work*
-.jpp_bm_*
-.pb_chk_*
-.jpp_diag_*
-.jpp_cat_*
+# Temp / artifacts
 *.bak
-*.orig.bak
-*.pre_turbo.bak
-*.pre_x64.bak
-
-# OS and editor files
-.DS_Store
-*.swp
-*~
-*.apk
-*.idsig
-*.apk.idsig
+*.o
+*.nvmc
+*.jar
+*.wsod
+*.ppm
+.test_ok
+.test_ok.sdp
+all_sdp_files.txt
+apply_and_rebuild.sh
+ship_websod_and_pure.sh
+fix_bench_and_test_all.sh

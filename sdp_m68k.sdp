@@ -1,5 +1,5 @@
 // SodiumPlus Motorola 68020+ (m68k) Big-Endian ELF32 + Multi-Pass IR Backend (sdp_m68k.sdp)
-// 100% Zero-C Pure sodiumplus (self-host compatible). Target: Linux m68k (EM_68K = 4, ELFDATA2MSB = 2).
+// Self-hosted backend. Target: Linux m68k (EM_68K = 4, ELFDATA2MSB = 2).
 // Requires c_u16_be / c_u32_be / c_patch32_be / pure_write_elf32_be from sdp_ppc32.sdp.
 //
 // Register map:

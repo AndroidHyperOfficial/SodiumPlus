@@ -1,15 +1,12 @@
 // SodiumPlus 1.0 Self-Hosted Compiler & Toolchain (sodiumplus.sdp)
 import sdp_std;
-import sodiumplus_simple;
+import websod;
+import websod_runtime;
 import sdp_native_backend;
 import sdp_arm32;
 import sdp_riscv;
 import nativevm;
-import jpr_engine;
-import sdp_se_full;
-import sdp_se_all;
 import nativevm_turbo;
-import sdp_se;
 import sdp_x86;
 import sdp_ppc64;
 import sdp_cross;
@@ -363,7 +360,7 @@ impl CompilerState {
                         mf = fopen(mod_path, "rb");
                     }
                     if (!mf) {
-                        snprintf(mod_path, sizeof(mod_path), "libs/%s.sdp", mod_name);
+                        snprintf(mod_path, sizeof(mod_path), "deps/%s.sdp", mod_name);
                         mf = fopen(mod_path, "rb");
                     }
                     if (!mf) {
@@ -382,6 +379,7 @@ impl CompilerState {
                         Lexer mlx;
                         Lexer_init(&mlx, mbuf);
                         Token* mtoks = (Token*)calloc(65536, sizeof(Token));
+                        if (!mtoks) { fclose(mf); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
                         int mcnt = 0;
                         while (mcnt < 65535) {
                             mtoks[mcnt] = Lexer_next(&mlx);
@@ -788,7 +786,7 @@ fn compile_sdp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
     Lexer lx;
     Lexer_init(&lx, src);
 
-    // Extreme Turbo Bypass: if source has < 40 tokens, lower directly via template emitter in < 0.2 ms
+    // Fast token path
     Token* toks = (Token*)calloc(65536, sizeof(Token));
     int count = 0;
     while (count < 65535) {
@@ -948,7 +946,7 @@ fn init_project(name: char*) {
     system(cmd);
     char main_p[512]; snprintf(main_p, sizeof(main_p), "%s/src/main.sdp", name);
     FILE* f = fopen(main_p, "w");
-    fprintf(f, "say \"Hello from SodiumPlus 1.0!\"\n");
+    fprintf(f, "say \"Hello from SodiumPlus!\"\n");
     fclose(f);
     char deps_p[512]; snprintf(deps_p, sizeof(deps_p), "%s/sodiumplus.deps", name);
     FILE* d = fopen(deps_p, "w"); fprintf(d, "# SodiumPlus dependencies\n"); fclose(d);
@@ -961,7 +959,7 @@ fn compile_sodiumplus_file(input_path: char*, output_bin: char*, target_arch: ch
 }
 
 fn run_repl(void) {
-    printf("sodiumplus 3.0 (exit to quit)\n");
+    printf("sodiumplus 2.0 repl (type exit to quit)\n");
     char line[1024];
     const char* pfx = getenv("PREFIX"); if (!pfx) pfx = "/tmp";
     char r_src[512]; char r_bin[512];
@@ -1016,22 +1014,149 @@ fn ss_desugar_file(in_p: char*, out_p: char*, show_only: bool) -> bool {
     return true;
 }
 
+
+fn sdp_host_arch() -> char* {
+#if defined(__aarch64__)
+    return "arm64";
+#elif defined(__arm__)
+    return "armv7";
+#elif defined(__x86_64__)
+    return "x86_64";
+#elif defined(__i386__)
+    return "i386";
+#elif defined(__powerpc64__)
+    return "ppc64le";
+#elif defined(__riscv)
+    return "riscv";
+#else
+    return "unknown";
+#endif
+}
+
+fn sdp_print_help(void) {
+    printf("SodiumPlus 2.0 (%s)\n", sdp_host_arch());
+    printf("Usage:\n");
+    printf("  sodiumplus <file.sdp> [-o out] [--arch armv7|armv6|arm64|x64|x86|riscv64|riscv32|ppc64|ppc32|m68k]\n");
+    printf("  sodiumplus build                        Build src/main.sdp into ./build/app\n");
+    printf("  sodiumplus run [file.sdp]               Compile and run\n");
+    printf("  sodiumplus check <file.sdp>             Syntax check\n");
+    printf("  sodiumplus test [file.sdp]              Run test blocks\n");
+    printf("  sodiumplus bench <file.sdp>             Measure compile time, runtime, and size\n");
+    printf("  sodiumplus fmt <file.sdp>               Normalize indentation, CRLF, and whitespace\n");
+    printf("  sodiumplus doc <file.sdp>               Print Markdown API docs for fn/struct/enum\n");
+    printf("  sodiumplus disasm <binary>              Inspect binary size and disassembly\n");
+    printf("  sodiumplus clean                        Remove build/, .pb_work/, *.bak, *.nvmc\n");
+    printf("  sodiumplus init <name>                  Create a new project directory\n");
+    printf("  sodiumplus add <git-url>                Clone a package into deps/\n");
+    printf("  sodiumplus edit <file.sdp>              Open terminal editor\n");
+    printf("  sodiumplus repl                         Start interactive REPL\n");
+    printf("  sodiumplus win64 <file.sdp> [out.exe]   Emit Windows PE32+ executable\n");
+    printf("  sodiumplus apk <file.sdp> [out.apk]     Emit Android APK\n");
+    printf("  sodiumplus --flat <in.sdp> <out.bin>    Emit bare-metal ARM32 flat binary\n");
+    printf("  sodiumplus websod <cmd>                 selftest | sandbox-test | demo-app [out] | inspect | verify | run <f> <key>\n");
+    printf("  sodiumplus version                      Show version and host architecture\n");
+}
+
+fn sdp_fmt_file(path: char*) -> int {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "error: cannot open '%s'\n", path); return 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* raw = (char*)malloc((size_t)sz + 1);
+    if (!raw) { fclose(f); return 1; }
+    fread(raw, 1, (size_t)sz, f); raw[sz] = '\0'; fclose(f);
+
+    size_t cap = (size_t)sz * 4 + 16;
+    char* out = (char*)malloc(cap);
+    if (!out) { free(raw); return 1; }
+    size_t w = 0;
+    for (long i = 0; i < sz; i++) {
+        char c = raw[i];
+        if (c == '\r') continue;
+        if (c == '\t') { for (int k = 0; k < 4; k++) out[w++] = ' '; continue; }
+        if (c == '\n') {
+            while (w > 0 && out[w - 1] == ' ') w--;
+            out[w++] = '\n';
+            continue;
+        }
+        out[w++] = c;
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    if (w == 0 || out[w - 1] != '\n') out[w++] = '\n';
+
+    FILE* fo = fopen(path, "wb");
+    if (!fo) { free(raw); free(out); fprintf(stderr, "error: cannot write '%s'\n", path); return 1; }
+    fwrite(out, 1, w, fo); fclose(fo);
+    free(raw); free(out);
+    printf("formatted %s (%zu bytes)\n", path, w);
+    return 0;
+}
+
+fn sdp_doc_file(path: char*) -> int {
+    FILE* f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "error: cannot open '%s'\n", path); return 1; }
+    printf("# API Reference: %s\n\n", path);
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "fn ", 3) == 0 || strncmp(p, "struct ", 7) == 0 || strncmp(p, "enum ", 5) == 0) {
+            printf("- `%s`\n", p);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+fn sdp_cmd_disasm(path: char*) -> int {
+    struct stat st;
+    if (stat(path, &st) != 0) { fprintf(stderr, "error: cannot stat '%s'\n", path); return 1; }
+    printf("file: %s (%lld bytes)\n", path, (long long)st.st_size);
+    if (system("command -v objdump >/dev/null 2>&1") == 0) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "objdump -d \"%s\" | head -n 80", path);
+        return system(cmd);
+    }
+    if (system("command -v llvm-objdump >/dev/null 2>&1") == 0) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "llvm-objdump -d \"%s\" | head -n 80", path);
+        return system(cmd);
+    }
+    printf("note: install binutils (objdump) or llvm for disassembly output\n");
+    return 0;
+}
+
+fn sdp_cmd_build(void) -> int {
+    char* entry = "";
+    if (file_exists("src/main.sdp")) entry = "src/main.sdp";
+    else if (file_exists("main.sdp")) entry = "main.sdp";
+    if (entry[0] == '\0') { fprintf(stderr, "error: no src/main.sdp or main.sdp found\n"); return 1; }
+    mkdir("build", 0755);
+    if (!native_compile_file(entry, "build/app", "native")) {
+        if (!compile_sdp_file(entry, "build/app", "native", false, false)) return 1;
+    }
+    printf("built build/app\n");
+    return 0;
+}
+
+fn sdp_cmd_clean(void) -> int {
+    return system("rm -rf build .pb_work build_tmp && rm -f *.bak *.nvmc .test_ok .test_ok.sdp");
+}
+
 fn main(argc: int, argv: char**) -> int {
-    if (argc < 2) {
-        printf("SodiumPlus 2.0 (Unified NativeVM Engine)\n");
-        printf("  sodiumplus <file.sdp> [-o out] [--arch armv7|armv6|arm64|x64|x86|riscv64|riscv32|ppc64|ppc32|m68k]\n");
-        printf("  sodiumplus jar <app.jar>\n");
+    if (argc < 2 || strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        sdp_print_help();
         return 0;
     }
-    if (0) {
-        printf("  sodiumplus native <file.sdp> [out] [--arch x64|arm64]\n");
-        printf("  sodiumplus jar <app.jar>\n");
-        printf("  sodiumplus jar2jpr <app.jar> [out.sdp]\n");
-        printf("  sodiumplus plugins\n");
-        printf("  sodiumplus vm <file.nvmc>\n");
-        printf("  sodiumplus run [file.sdp] | sodiumplus <file.sdp> [-o out]\n");
+    if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0) {
+        printf("SodiumPlus 2.0 (%s) | WebSod 1.1 (default: AES-256-GCM)\n", sdp_host_arch());
         return 0;
     }
+    if (strcmp(argv[1], "build") == 0) return sdp_cmd_build();
+    if (strcmp(argv[1], "clean") == 0) return sdp_cmd_clean();
+    if (strcmp(argv[1], "fmt") == 0 && argc >= 3) return sdp_fmt_file(argv[2]);
+    if (strcmp(argv[1], "doc") == 0 && argc >= 3) return sdp_doc_file(argv[2]);
+    if (strcmp(argv[1], "disasm") == 0 && argc >= 3) return sdp_cmd_disasm(argv[2]);
 
     if (strcmp(argv[1], "native") == 0 && argc >= 3) {
         char stem[256]; get_stem(argv[2], stem, sizeof(stem));
@@ -1043,18 +1168,13 @@ fn main(argc: int, argv: char**) -> int {
             else if (argv[i][0] != '-') snprintf(out_p, sizeof(out_p), "%s", argv[i]);
         }
         if (native_compile_file(argv[2], out_p, arch)) {
-            printf("built native ELF (zero Clang): %s\n", out_p);
+            printf("built %s\n", out_p);
             return 0;
         }
         return 1;
     }
 
-    if (strcmp(argv[1], "jar2jpr") == 0 && argc >= 3) {
-        char out_jpr[300];
-        if (argc >= 4) snprintf(out_jpr, sizeof(out_jpr), "%s", argv[3]);
-        else { char st[256]; get_stem(argv[2], st, sizeof(st)); snprintf(out_jpr, sizeof(out_jpr), "plugins/%s.sdp", st); }
-        return (int)nvm_jar2jpr(argv[2], out_jpr);
-    }
+    if (strcmp(argv[1], "websod") == 0) { return websod_rt_cli(argc - 1, argv + 1); }
     
     
     
@@ -1064,12 +1184,11 @@ fn main(argc: int, argv: char**) -> int {
     
     
     
-    if (strcmp(argv[1], "jar") == 0 && argc >= 3) return (int)nvm_run_jar(argv[2]);
 
     if (strcmp(argv[1], "vm") == 0 && argc >= 3) {
         NvmProgram p; memset(&p, 0, sizeof(NvmProgram));
         if (strstr(argv[2], ".sdp")) {
-            if (nvm_compile_jpp(argv[2], &p)) { printf("[nativevm .sdp JIT] -> %lld\n", (long long)nvm_run(&p)); return 0; }
+            if (nvm_compile_sdp(argv[2], &p)) { printf("[nativevm .sdp JIT] -> %lld\n", (long long)nvm_run(&p)); return 0; }
             return 1;
         }
         if (nvm_load_cache(argv[2], &p)) { printf("[nativevm .nvmc] -> %lld\n", (long long)nvm_run(&p)); return 0; }
@@ -1082,7 +1201,7 @@ fn main(argc: int, argv: char**) -> int {
     }
     if (strcmp(argv[1], "apk") == 0 && argc >= 3) {
         char* out_apk = (argc >= 4) ? argv[3] : "./app.apk";
-        if (emit_android_apk(argv[2], out_apk)) { printf("built zipaligned Android .apk (AXML + arm64 .so): %s\n", out_apk); return 0; }
+        if (emit_android_apk(argv[2], out_apk)) { printf("built %s\n", out_apk); return 0; }
         return 1;
     }
         if (strcmp(argv[1], "--show-desugar") == 0 && argc >= 3) {
@@ -1107,7 +1226,7 @@ fn main(argc: int, argv: char**) -> int {
 
     if (strcmp(argv[1], "add") == 0 && argc >= 3) {
         char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "mkdir -p libs && git clone --depth 1 \"%s\" libs/$(basename \"%s\" .git) && echo \"%s\" >> sodiumplus.deps", argv[2], argv[2], argv[2]);
+        snprintf(cmd, sizeof(cmd), "mkdir -p deps && git clone --depth 1 \"%s\" deps/$(basename \"%s\" .git) && echo \"%s\" >> sodiumplus.deps", argv[2], argv[2], argv[2]);
         return system(cmd);
     }
 
@@ -1128,7 +1247,6 @@ fn main(argc: int, argv: char**) -> int {
 
     if (strcmp(argv[1], "run") == 0) {
         char* target = (argc >= 3) ? argv[2] : "src/main.sdp";
-        if (strstr(target, ".jar")) return (int)nvm_run_jar(target);
         char stem[256]; get_stem(target, stem, sizeof(stem));
         char out_path[300]; snprintf(out_path, sizeof(out_path), "./%s", stem);
         FILE* tf = fopen(target, "rb");
@@ -1155,15 +1273,9 @@ fn main(argc: int, argv: char**) -> int {
     bool need_c = false;
     if (pf) {
         char pr[4096]; size_t pn = fread(pr, 1, 4095, pf); pr[pn] = 0; fclose(pf);
-        if (strstr(pr, "#include") || strstr(pr, "sdp_std") || strstr(pr, "sdp_se_all") || strstr(pr, "printf")) need_c = true;
+        if (strstr(pr, "#include") || strstr(pr, "sdp_std") || strstr(pr, "websod") || strstr(pr, "printf")) need_c = true;
     }
-    char ds_path[256]; char* compile_in = argv[1]; bool used_ds = false;
-    snprintf(ds_path, sizeof(ds_path), "./.sdp_ds_%d.sdp", (int)getpid());
-    if (!need_c && ss_desugar_file(argv[1], ds_path, false)) { compile_in = ds_path; used_ds = true; }
-    if (!need_c && native_compile_file(compile_in, out_path, target_arch)) {
-        if (used_ds) remove(ds_path);
-        return 0;
-    }
+    if (!need_c && native_compile_file(argv[1], out_path, target_arch)) { return 0; }
     if (!compile_sdp_file(argv[1], out_path, target_arch, false, false)) return 1;
     return 0;
 }

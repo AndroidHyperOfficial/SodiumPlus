@@ -6,7 +6,7 @@ fn p_pow2(x: int) -> int {
 import sdp_multipass_ir;
 import sdp_ppc32;
 import sdp_m68k;
-// SodiumPlus 100% Zero-C Self-Hosting Compiler (sdp_pure.sdp)
+// SodiumPlus Self-Hosting Compiler (sdp_pure.sdp)
 
 fn s_len(s: int) -> int {
     let mut i = 0;
@@ -167,7 +167,7 @@ fn pure_add_tok(ctx: int, kind: int, sp: int, iv: int, ln: int) {
     ctx[1] = n + 1;
 }
 
-fn s_join_jpp(dir: int, name: int) -> int {
+fn s_join_sdp(dir: int, name: int) -> int {
     let dl = s_len(dir); let nl = s_len(name);
     let out = arena_alloc(dl + nl + 8); let mut k = 0;
     if dl > 0 && !(dl == 1 && mem_get8(dir, 0) == 46) {
@@ -175,7 +175,7 @@ fn s_join_jpp(dir: int, name: int) -> int {
         mem_put8(out, k, 47); k = k + 1;
     }
     for i in 0..nl { mem_put8(out, k, mem_get8(name, i)); k = k + 1; }
-    mem_put8(out, k, 46); mem_put8(out, k+1, 106); mem_put8(out, k+2, 112); mem_put8(out, k+3, 112); mem_put8(out, k+4, 0);
+    mem_put8(out, k, 46); mem_put8(out, k+1, 115); mem_put8(out, k+2, 100); mem_put8(out, k+3, 112); mem_put8(out, k+4, 0);
     return out;
 }
 fn pure_has_imp(ctx: int, nm: int) -> int {
@@ -231,9 +231,9 @@ fn pure_tokenize(ctx: int, src: int) {
                 while is_ws(mem_get8(src, p)) || mem_get8(src, p) == 59 { p = p + 1; }
                 if pure_has_imp(ctx, mn) == 0 {
                     let imps = ctx[24]; imps[ctx[25]] = mn; ctx[25] = ctx[25] + 1;
-                    let mp = s_join_jpp(ctx[26], mn);
+                    let mp = s_join_sdp(ctx[26], mn);
                     let mut mfd = sys_open(mp, 0, 0);
-                    if mfd < 0 { mfd = sys_open(s_join_jpp(".", mn), 0, 0); }
+                    if mfd < 0 { mfd = sys_open(s_join_sdp(".", mn), 0, 0); }
                     if mfd >= 0 {
                         let mb = arena_alloc(524288); let mut ml = 0; let mut nr = 1;
                         while ml < 520000 && nr > 0 { nr = sys_read(mfd, mb + ml, 4096); if nr > 0 { ml = ml + nr; } }
@@ -1081,6 +1081,10 @@ fn main() {
                 else if s_eq(ar, "armv7") || s_eq(ar, "arm") || s_eq(ar, "armv7l") || s_eq(ar, "armv8l") { f_arch = 2; }
                 else if s_eq(ar, "x86") || s_eq(ar, "i386") || s_eq(ar, "i686") { f_arch = 3; }
                 else if s_eq(ar, "ppc64") || s_eq(ar, "ppc64le") { f_arch = 4; }
+                else if s_eq(ar, "ppc32") || s_eq(ar, "powerpc") { f_arch = 5; }
+                else if s_eq(ar, "m68k") || s_eq(ar, "68020") { f_arch = 6; }
+                else if s_eq(ar, "ppc32") || s_eq(ar, "powerpc") { f_arch = 5; }
+                else if s_eq(ar, "m68k") || s_eq(ar, "68020") { f_arch = 6; }
                 ai = ai + 2;
             } else if s_eq(av, "-v") || s_eq(av, "--verbose") { verb = 1; ai = ai + 1; }
             else if s_eq(av, "-o") && sys_argv(ai + 1) != 0 {
@@ -1105,10 +1109,6 @@ fn main() {
     let ilen = s_len(in_p); let mut lsl = -1;
     for k in 0..ilen { if mem_get8(in_p, k) == 47 { lsl = k; } }
     if lsl > 0 { ctx[26] = s_copy_arena(in_p, lsl); } else { ctx[26] = "."; }
-    ctx[24] = arena_alloc(512); ctx[25] = 0;
-    let ilen = s_len(in_p); let mut lsl = -1;
-    for k in 0..ilen { if mem_get8(in_p, k) == 47 { lsl = k; } }
-    if lsl > 0 { ctx[26] = s_copy_arena(in_p, lsl); } else { ctx[26] = "."; }
 
     // Auto-detect target arch from own ELF64 e_machine header (0xB7=ARM64, 0x3E=x86_64)
     let sfd = sys_open(sys_argv(0), 0, 0);
@@ -1117,10 +1117,10 @@ fn main() {
 
     pure_tokenize(ctx, src); pure_add_tok(ctx, 0, "", 0, 1);
     ctx[27] = verb; if verb!=0 { say "[v] enter p32_compile"; } if ctx[3] == 2 { return p32_compile(ctx, out_p); }
-    if ctx[3] == 3 { ir_init(ctx, 14); q_emit_startup(ctx); q_emit_helpers(ctx); let fns=ctx[10]; let fos=ctx[11]; fns[0]="main"; fos[0]=ctx[5]; ctx[12]=1; p_lower_ir_main(ctx);  q_emit_ir(ctx, 0); if q_finalize_elf(ctx, out_p)==0 { return 1; } return 0; }
-    if ctx[3] == 4 { ir_init(ctx, 6);  m_emit_startup(ctx); m_emit_helpers(ctx); let fns=ctx[10]; let fos=ctx[11]; fns[0]="main"; fos[0]=ctx[5]; ctx[12]=1; p_lower_ir_main(ctx);  m_emit_ir(ctx, 0); if m_finalize_elf(ctx, out_p)==0 { return 1; } return 0; }
     if ctx[3] == 3 { return px86_compile(ctx, out_p); }
     if ctx[3] == 4 { return p64_compile(ctx, out_p); }
+    if ctx[3] == 5 { return p_lower_ir_all(ctx, 14, 5, out_p); }
+    if ctx[3] == 6 { return p_lower_ir_all(ctx, 6,  6, out_p); }
 
     let cp = ctx[13];
     if ctx[3] != 0 {
@@ -1283,7 +1283,7 @@ fn d_prim(ctx: int, out: int, sd: int) {
         if s_eq(ts,"sys_argc")&&p_eat(ctx,"(") { p_eat(ctx,")"); d_ldr(ctx,0,8,0); out[0]=0; out[1]=0; return; }
         if s_eq(ts,"sys_argv")&&p_eat(ctx,"(") { d_cargs(ctx,sd); d_addi(ctx,0,0,1); d_lsli(ctx,0,0,2); d_alu(ctx,0xE0800000,0,8,0); d_ldr(ctx,0,0,0); out[0]=0; out[1]=0; return; }
         if s_eq(ts,"sys_time_ms")&&p_eat(ctx,"(") { p_eat(ctx,")"); d_subi(ctx,13,13,8); d_movw(ctx,0,1); d_mov(ctx,1,13); d_movw(ctx,7,263); c_u32(ctx,0xEF000000); d_ldr(ctx,0,13,0); d_imm(ctx,2,1000); d_mul(ctx,0,0,2); d_addi(ctx,13,13,8); out[0]=0; out[1]=0; return; }
-        if s_eq(ts,"sys_mmap")&&p_eat(ctx,"(") { d_cargs(ctx,sd); d_mov(ctx,1,0); d_movw(ctx,0,0); d_movw(ctx,2,3); d_movw(ctx,3,0x22); d_imm(ctx,12,-1); d_mov(ctx,4,12); d_movw(ctx,5,0); d_movw(ctx,7,192); c_u32(ctx,0xEF000000); out[0]=0; out[1]=0; return; }
+        if s_eq(ts,"sys_mmap")&&p_eat(ctx,"(") { d_cargs(ctx,sd); c_u32(ctx,0xE92D00B0); d_mov(ctx,1,0); d_movw(ctx,0,0); d_movw(ctx,2,3); d_movw(ctx,3,0x22); d_imm(ctx,12,-1); d_mov(ctx,4,12); d_movw(ctx,5,0); d_movw(ctx,7,192); c_u32(ctx,0xEF000000); c_u32(ctx,0xE8BD00B0); out[0]=0; out[1]=0; return; }
         if s_eq(ts,"sys_mprotect_rx")&&p_eat(ctx,"(") { d_cargs(ctx,sd); d_push0(ctx); d_mov(ctx,12,1); d_movw(ctx,2,5); d_movw(ctx,7,125); c_u32(ctx,0xEF000000); d_pop(ctx,0); d_alu(ctx,0xE0800000,1,0,12); d_movw(ctx,2,0); d_movw(ctx,7,2); d_movt(ctx,7,15); c_u32(ctx,0xEF000000); out[0]=0; out[1]=0; return; }
         if s_eq(ts,"sys_call1")&&p_eat(ctx,"(") { d_cargs(ctx,sd); d_mov(ctx,12,0); d_mov(ctx,0,1); c_u32(ctx,0xE12FFF3C); out[0]=0; out[1]=0; return; }
         if (s_eq(ts,"sys_open")||s_eq(ts,"sys_read")||s_eq(ts,"sys_write")||s_eq(ts,"sys_close")||s_eq(ts,"sys_chmod")||s_eq(ts,"sys_unlink"))&&p_eat(ctx,"(") {
@@ -2190,8 +2190,6 @@ fn p64_compile(ctx: int, out_p: int) -> int {
     p6_imm(ctx, 6, 1); c_u32(ctx, 0x7C6300D0); p6_patch(ctx, sn, ctx[5]); p6_imm(ctx, 7, 10);
     let lt = ctx[5];
     c_u32(ctx, 0x3884FFFF); // addi r4, r4, -1
-    c_u32(ctx, 0x7C833BD2); // divd r4, r3, r7 -> wait, r4 is ptr! use r8!
-    // fix:
     p6_mr(ctx, 8, 3); c_u32(ctx, 0x7C683BD2); c_u32(ctx, 0x7CC339D2); c_u32(ctx, 0x7C664050);
     c_u32(ctx, 0x38630030); c_u32(ctx, 0x98640000); p6_mr(ctx, 3, 8); c_u32(ctx, 0x2C030000);
     let lj = ctx[5]; c_u32(ctx, 0x40820000); p6_patch(ctx, lj, lt);
@@ -2240,22 +2238,343 @@ fn p64_compile(ctx: int, out_p: int) -> int {
     return 0;
 }
 
-fn p_lower_ir_main(ctx: int) {
-    ctx[17] = 0;
-    while ctx[2] < ctx[1] {
-        if p_eat(ctx, "let") != 0 {
-            p_eat(ctx, "mut"); let vn = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
-            if p_eat(ctx, ":") != 0 { ctx[2] = ctx[2] + 1; }
-            p_eat(ctx, "="); let rv = ir_new_vreg(ctx);
-            if t_kind(ctx, ctx[2]) == 2 { ir_emit(ctx, 2, rv, t_ival(ctx, ctx[2]), 0, 0); ctx[2] = ctx[2] + 1; }
-            else { let sr = p_find_loc(ctx, t_str(ctx, ctx[2])); if sr >= 0 { ir_emit(ctx, 1, rv, sr, 0, 0); } ctx[2] = ctx[2] + 1; }
-            p_add_loc(ctx, vn);
-        } else if p_eat(ctx, "return") != 0 {
-            let r0 = ir_new_vreg(ctx);
-            if t_kind(ctx, ctx[2]) == 2 { ir_emit(ctx, 2, r0, t_ival(ctx, ctx[2]), 0, 0); }
-            else { let sr = p_find_loc(ctx, t_str(ctx, ctx[2])); if sr >= 0 { ir_emit(ctx, 1, r0, sr, 0, 0); } else { ir_emit(ctx, 2, r0, 0, 0, 0); } }
-            ir_emit(ctx, 27, 0, r0, 0, 0); ctx[2] = ctx[2] + 1;
-        } else { ctx[2] = ctx[2] + 1; }
+fn p_ir_expr(ctx: int) -> int;
+fn p_ir_stmt(ctx: int);
+
+fn p_ir_str(ctx: int, s: int) -> int {
+    let sl = s_len(s); let ro = ctx[6]; let rl = ctx[7];
+    for k in 0..sl { mem_put8(ro, rl + k, mem_get8(s, k)); }
+    mem_put8(ro, rl + sl, 0); ctx[7] = rl + sl + 1;
+    let rv = ir_new_vreg(ctx);
+    ir_emit(ctx, 30, rv, rl, 0, 0);
+    return rv;
+}
+
+fn p_ir_prim(ctx: int) -> int {
+    let p = ctx[2]; let k = t_kind(ctx, p); let ts = t_str(ctx, p);
+    if k == 2 {
+        ctx[2] = p + 1;
+        let rv = ir_new_vreg(ctx);
+        ir_emit(ctx, 2, rv, t_ival(ctx, p), 0, 0);
+        return rv;
     }
-    let rz = ir_new_vreg(ctx); ir_emit(ctx, 2, rz, 0, 0, 0); ir_emit(ctx, 27, 0, rz, 0, 0);
+    if k == 3 {
+        ctx[2] = p + 1;
+        return p_ir_str(ctx, ts);
+    }
+    if p_eat(ctx, "(") != 0 {
+        let v = p_ir_expr(ctx);
+        p_eat(ctx, ")");
+        return v;
+    }
+    if k == 1 {
+        ctx[2] = p + 1;
+        if s_eq(ts, "arena_alloc") != 0 && p_eat(ctx, "(") != 0 {
+            let sz = p_ir_expr(ctx); p_eat(ctx, ")");
+            let rv = ir_new_vreg(ctx);
+            ir_emit(ctx, 41, rv, sz, 0, 0);
+            return rv;
+        }
+        if s_eq(ts, "mem_get64") != 0 && p_eat(ctx, "(") != 0 {
+            let ba = p_ir_expr(ctx); p_eat(ctx, ",");
+            let ix = p_ir_expr(ctx); p_eat(ctx, ")");
+            let sh = ir_new_vreg(ctx); ir_emit(ctx, 2, sh, 2, 0, 0);
+            let off = ir_new_vreg(ctx); ir_emit(ctx, 8, off, ix, sh, 0);
+            let rv = ir_new_vreg(ctx); ir_emit(ctx, 21, rv, ba, off, 0);
+            return rv;
+        }
+        if s_eq(ts, "mem_get8") != 0 && p_eat(ctx, "(") != 0 {
+            let ba = p_ir_expr(ctx); p_eat(ctx, ",");
+            let ix = p_ir_expr(ctx); p_eat(ctx, ")");
+            let rv = ir_new_vreg(ctx); ir_emit(ctx, 23, rv, ba, ix, 0);
+            return rv;
+        }
+        if p_eat(ctx, "(") != 0 {
+            let avs = arena_alloc(64);
+            let mut ac = 0;
+            while p_is(ctx, ")") == 0 && ctx[2] < ctx[1] {
+                let op0 = ctx[2];
+                if ac < 8 { avs[ac] = p_ir_expr(ctx); ac = ac + 1; } else { p_ir_expr(ctx); }
+                p_eat(ctx, ",");
+                if ctx[2] == op0 { ctx[2] = ctx[2] + 1; }
+            }
+            p_eat(ctx, ")");
+            for ai in 0..ac { ir_emit(ctx, 25, ai, avs[ai], 0, 0); }
+            let rv = ir_new_vreg(ctx);
+            ir_emit(ctx, 26, rv, ts, 0, 0);
+            return rv;
+        }
+        let idx = p_find_loc(ctx, ts);
+        let vmap = ctx[42];
+        let mut rv = 0;
+        if idx >= 0 { rv = vmap[idx]; } else { rv = ir_new_vreg(ctx); ir_emit(ctx, 2, rv, 0, 0, 0); }
+        if p_eat(ctx, "[") != 0 {
+            let ix = p_ir_expr(ctx); p_eat(ctx, "]");
+            let sh = ir_new_vreg(ctx); ir_emit(ctx, 2, sh, 2, 0, 0);
+            let off = ir_new_vreg(ctx); ir_emit(ctx, 8, off, ix, sh, 0);
+            let ld = ir_new_vreg(ctx); ir_emit(ctx, 21, ld, rv, off, 0);
+            return ld;
+        }
+        return rv;
+    }
+    let z = ir_new_vreg(ctx); ir_emit(ctx, 2, z, 0, 0, 0); return z;
+}
+
+fn p_ir_unary(ctx: int) -> int {
+    if p_eat(ctx, "-") != 0 {
+        let a = p_ir_unary(ctx); let rv = ir_new_vreg(ctx); ir_emit(ctx, 13, rv, a, 0, 0); return rv;
+    }
+    if p_eat(ctx, "!") != 0 {
+        let a = p_ir_unary(ctx); let rv = ir_new_vreg(ctx); ir_emit(ctx, 14, rv, a, 0, 0); return rv;
+    }
+    return p_ir_prim(ctx);
+}
+
+fn p_ir_mul(ctx: int) -> int {
+    let mut l = p_ir_unary(ctx);
+    while p_is(ctx, "*") != 0 || p_is(ctx, "/") != 0 || p_is(ctx, "%") != 0 {
+        let op = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        let r = p_ir_unary(ctx); let rv = ir_new_vreg(ctx);
+        let mut opc = 5; if s_eq(op, "/") != 0 { opc = 6; } else if s_eq(op, "%") != 0 { opc = 7; }
+        ir_emit(ctx, opc, rv, l, r, 0); l = rv;
+    }
+    return l;
+}
+
+fn p_ir_add(ctx: int) -> int {
+    let mut l = p_ir_mul(ctx);
+    while p_is(ctx, "+") != 0 || p_is(ctx, "-") != 0 {
+        let op = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        let r = p_ir_mul(ctx); let rv = ir_new_vreg(ctx);
+        let mut opc = 3; if s_eq(op, "-") != 0 { opc = 4; }
+        ir_emit(ctx, opc, rv, l, r, 0); l = rv;
+    }
+    return l;
+}
+
+fn p_ir_bit(ctx: int) -> int {
+    let mut l = p_ir_add(ctx);
+    while p_is(ctx, "&") != 0 || p_is(ctx, "|") != 0 || p_is(ctx, "^") != 0 || p_is(ctx, "<<") != 0 || p_is(ctx, ">>") != 0 {
+        let op = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        let r = p_ir_add(ctx); let rv = ir_new_vreg(ctx);
+        let mut opc = 10;
+        if s_eq(op, "|") != 0 { opc = 11; }
+        else if s_eq(op, "^") != 0 { opc = 12; }
+        else if s_eq(op, "<<") != 0 { opc = 8; }
+        else if s_eq(op, ">>") != 0 { opc = 9; }
+        ir_emit(ctx, opc, rv, l, r, 0); l = rv;
+    }
+    return l;
+}
+
+fn p_ir_cmp(ctx: int) -> int {
+    let mut l = p_ir_bit(ctx);
+    while p_is(ctx, "==") != 0 || p_is(ctx, "!=") != 0 || p_is(ctx, "<") != 0 || p_is(ctx, "<=") != 0 || p_is(ctx, ">") != 0 || p_is(ctx, ">=") != 0 {
+        let op = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        let r = p_ir_bit(ctx); let rv = ir_new_vreg(ctx);
+        let mut cc = 0;
+        if s_eq(op, "!=") != 0 { cc = 1; }
+        else if s_eq(op, "<") != 0 { cc = 2; }
+        else if s_eq(op, "<=") != 0 { cc = 3; }
+        else if s_eq(op, ">") != 0 { cc = 4; }
+        else if s_eq(op, ">=") != 0 { cc = 5; }
+        ir_emit(ctx, 15, rv, l, r, cc); l = rv;
+    }
+    return l;
+}
+
+fn p_ir_expr(ctx: int) -> int { return p_ir_cmp(ctx); }
+
+fn p_ir_block(ctx: int) {
+    p_eat_c(ctx, 123);
+    while p_is_c(ctx, 125) == 0 && ctx[2] < ctx[1] {
+        let op = ctx[2];
+        p_ir_stmt(ctx);
+        if ctx[2] == op { ctx[2] = ctx[2] + 1; }
+    }
+    p_eat_c(ctx, 125);
+}
+
+fn p_ir_stmt(ctx: int) {
+    if p_eat(ctx, ";") != 0 { return; }
+    if p_is_c(ctx, 123) != 0 { p_ir_block(ctx); return; }
+    if p_eat(ctx, "say_str") != 0 {
+        p_eat(ctx, "("); let v = p_ir_expr(ctx); p_eat(ctx, ")"); p_eat(ctx, ";");
+        ir_emit(ctx, 25, 0, v, 0, 0);
+        let rv = ir_new_vreg(ctx); ir_emit(ctx, 26, rv, "__say_str", 0, 0); return;
+    }
+    if p_eat(ctx, "say") != 0 {
+        let mut is_s = 0; if t_kind(ctx, ctx[2]) == 3 { is_s = 1; }
+        let v = p_ir_expr(ctx); p_eat(ctx, ";");
+        ir_emit(ctx, 25, 0, v, 0, 0);
+        let rv = ir_new_vreg(ctx);
+        if is_s != 0 { ir_emit(ctx, 26, rv, "__say_str", 0, 0); }
+        else { ir_emit(ctx, 26, rv, "__say_int", 0, 0); }
+        return;
+    }
+    if p_eat(ctx, "mem_put64") != 0 && p_eat(ctx, "(") != 0 {
+        let ba = p_ir_expr(ctx); p_eat(ctx, ",");
+        let ix = p_ir_expr(ctx); p_eat(ctx, ",");
+        let vl = p_ir_expr(ctx); p_eat(ctx, ")"); p_eat(ctx, ";");
+        let sh = ir_new_vreg(ctx); ir_emit(ctx, 2, sh, 2, 0, 0);
+        let off = ir_new_vreg(ctx); ir_emit(ctx, 8, off, ix, sh, 0);
+        ir_emit(ctx, 22, vl, ba, off, 0); return;
+    }
+    if p_eat(ctx, "mem_put8") != 0 && p_eat(ctx, "(") != 0 {
+        let ba = p_ir_expr(ctx); p_eat(ctx, ",");
+        let ix = p_ir_expr(ctx); p_eat(ctx, ",");
+        let vl = p_ir_expr(ctx); p_eat(ctx, ")"); p_eat(ctx, ";");
+        ir_emit(ctx, 24, vl, ba, ix, 0); return;
+    }
+    if p_eat(ctx, "let") != 0 || p_eat(ctx, "mut") != 0 {
+        p_eat(ctx, "mut");
+        let vn = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        if p_eat(ctx, ":") != 0 { ctx[2] = ctx[2] + 1; }
+        p_eat(ctx, "=");
+        let src_v = p_ir_expr(ctx); p_eat(ctx, ";");
+        let idx = p_add_loc(ctx, vn);
+        let vmap = ctx[42];
+        if vmap[idx] < 0 { vmap[idx] = ir_new_vreg(ctx); }
+        ir_emit(ctx, 1, vmap[idx], src_v, 0, 0);
+        return;
+    }
+    if p_eat(ctx, "return") != 0 {
+        if p_is(ctx, ";") == 0 && p_is_c(ctx, 125) == 0 {
+            let rv = p_ir_expr(ctx);
+            ir_emit(ctx, 27, 0, rv, 0, 0);
+        } else {
+            let rz = ir_new_vreg(ctx); ir_emit(ctx, 2, rz, 0, 0, 0); ir_emit(ctx, 27, 0, rz, 0, 0);
+        }
+        p_eat(ctx, ";"); return;
+    }
+    if p_eat(ctx, "if") != 0 {
+        let cond = p_ir_expr(ctx);
+        let l_else = ir_new_label(ctx); let l_end = ir_new_label(ctx);
+        ir_emit(ctx, 18, l_else, cond, 0, 0);
+        p_ir_block(ctx);
+        if p_eat(ctx, "else") != 0 {
+            ir_emit(ctx, 17, l_end, 0, 0, 0);
+            ir_emit(ctx, 16, l_else, 0, 0, 0);
+            p_ir_stmt(ctx);
+            ir_emit(ctx, 16, l_end, 0, 0, 0);
+        } else {
+            ir_emit(ctx, 16, l_else, 0, 0, 0);
+        }
+        return;
+    }
+    if p_eat(ctx, "while") != 0 {
+        let lid = ir_new_loop(ctx);
+        let l_top = ir_new_label(ctx); let l_end = ir_new_label(ctx);
+        ir_emit(ctx, 28, lid, 0, 0, 0);
+        ir_emit(ctx, 16, l_top, 0, 0, 0);
+        let cond = p_ir_expr(ctx);
+        ir_emit(ctx, 18, l_end, cond, 0, 0);
+        p_ir_block(ctx);
+        ir_emit(ctx, 17, l_top, 0, 0, 0);
+        ir_emit(ctx, 16, l_end, 0, 0, 0);
+        ir_emit(ctx, 29, lid, 0, 0, 0);
+        return;
+    }
+    if p_eat(ctx, "for") != 0 {
+        let iv = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+        p_eat(ctx, "in");
+        let sv = p_ir_expr(ctx); p_eat(ctx, ".."); let ev = p_ir_expr(ctx);
+        let ii = p_add_loc(ctx, iv); let vmap = ctx[42];
+        if vmap[ii] < 0 { vmap[ii] = ir_new_vreg(ctx); }
+        let ir_i = vmap[ii];
+        ir_emit(ctx, 1, ir_i, sv, 0, 0);
+        let lid = ir_new_loop(ctx);
+        let l_top = ir_new_label(ctx); let l_end = ir_new_label(ctx);
+        let c1 = ir_new_vreg(ctx); let one = ir_new_vreg(ctx); ir_emit(ctx, 2, one, 1, 0, 0);
+        ir_emit(ctx, 28, lid, 0, 0, 0);
+        ir_emit(ctx, 16, l_top, 0, 0, 0);
+        ir_emit(ctx, 15, c1, ir_i, ev, 2);
+        ir_emit(ctx, 18, l_end, c1, 0, 0);
+        p_ir_block(ctx);
+        ir_emit(ctx, 3, ir_i, ir_i, one, 0);
+        ir_emit(ctx, 17, l_top, 0, 0, 0);
+        ir_emit(ctx, 16, l_end, 0, 0, 0);
+        ir_emit(ctx, 29, lid, 0, 0, 0);
+        return;
+    }
+    if t_kind(ctx, ctx[2]) == 1 && s_eq(t_str(ctx, ctx[2] + 1), "[") != 0 {
+        let an = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 2;
+        let ix = p_ir_expr(ctx); p_eat(ctx, "]"); p_eat(ctx, "=");
+        let vl = p_ir_expr(ctx); p_eat(ctx, ";");
+        let ai = p_find_loc(ctx, an); let vmap = ctx[42];
+        if ai >= 0 {
+            let sh = ir_new_vreg(ctx); ir_emit(ctx, 2, sh, 2, 0, 0);
+            let off = ir_new_vreg(ctx); ir_emit(ctx, 8, off, ix, sh, 0);
+            ir_emit(ctx, 22, vl, vmap[ai], off, 0);
+        }
+        return;
+    }
+    if t_kind(ctx, ctx[2]) == 1 && s_eq(t_str(ctx, ctx[2] + 1), "=") != 0 {
+        let vn = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 2;
+        let rv = p_ir_expr(ctx); p_eat(ctx, ";");
+        let idx = p_find_loc(ctx, vn); let vmap = ctx[42];
+        if idx >= 0 {
+            if vmap[idx] < 0 { vmap[idx] = ir_new_vreg(ctx); }
+            ir_emit(ctx, 1, vmap[idx], rv, 0, 0);
+        }
+        return;
+    }
+    p_ir_expr(ctx); p_eat(ctx, ";");
+}
+
+fn p_lower_ir_all(ctx: int, max_regs: int, arch_id: int, out_p: int) -> int {
+    if arch_id == 5 { q_emit_startup(ctx); q_emit_helpers(ctx); }
+    else { m_emit_startup(ctx); m_emit_helpers(ctx); }
+
+    let fns = ctx[10]; let fos = ctx[11];
+    fns[0] = "__say_int"; fos[0] = ctx[22];
+    fns[1] = "__say_str"; fos[1] = ctx[23];
+    ctx[12] = 2;
+
+    let mut has_fn = 0;
+    for k in 0..ctx[1] { if s_eq(t_str(ctx, k), "fn") != 0 { has_fn = 1; } }
+    if has_fn == 0 {
+        ir_init(ctx, max_regs);
+        ctx[17] = 0; ctx[42] = arena_alloc(4096);
+        let vm = ctx[42]; for k in 0..512 { vm[k] = -1; }
+        let fc = ctx[12]; fns[fc] = "main"; fos[fc] = ctx[5]; ctx[12] = fc + 1;
+        while ctx[2] < ctx[1] {
+            if p_eat(ctx, "import") != 0 { while ctx[2] < ctx[1] && p_eat(ctx, ";") == 0 { ctx[2] = ctx[2] + 1; } }
+            else { let op = ctx[2]; p_ir_stmt(ctx); if ctx[2] == op { ctx[2] = ctx[2] + 1; } }
+        }
+        let rz = ir_new_vreg(ctx); ir_emit(ctx, 2, rz, 0, 0, 0); ir_emit(ctx, 27, 0, rz, 0, 0);
+        ir_optimize_all(ctx);
+        if arch_id == 5 { q_emit_ir(ctx, 0); } else { m_emit_ir(ctx, 0); }
+    } else {
+        while ctx[2] < ctx[1] {
+            if p_eat(ctx, "fn") != 0 {
+                let fnm = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1;
+                let mut pc = 0; p_eat(ctx, "(");
+                let pnm = arena_alloc(128);
+                while p_is(ctx, ")") == 0 && ctx[2] < ctx[1] {
+                    pnm[pc] = t_str(ctx, ctx[2]); ctx[2] = ctx[2] + 1; pc = pc + 1;
+                    if p_eat(ctx, ":") != 0 { ctx[2] = ctx[2] + 1; }
+                    p_eat(ctx, ",");
+                }
+                p_eat(ctx, ")"); if p_eat(ctx, "->") != 0 { ctx[2] = ctx[2] + 1; }
+                ir_init(ctx, max_regs);
+                ctx[17] = 0; ctx[42] = arena_alloc(4096);
+                let vm = ctx[42]; for k in 0..512 { vm[k] = -1; }
+                for pi in 0..pc {
+                    let li = p_add_loc(ctx, pnm[pi]);
+                    vm[li] = ir_new_vreg(ctx);
+                }
+                let fc = ctx[12]; fns[fc] = fnm; fos[fc] = ctx[5]; ctx[12] = fc + 1;
+                p_ir_block(ctx);
+                let rz = ir_new_vreg(ctx); ir_emit(ctx, 2, rz, 0, 0, 0); ir_emit(ctx, 27, 0, rz, 0, 0);
+                ir_optimize_all(ctx);
+                if arch_id == 5 { q_emit_ir(ctx, pc); } else { m_emit_ir(ctx, pc); }
+            } else {
+                ctx[2] = ctx[2] + 1;
+            }
+        }
+    }
+    if arch_id == 5 { if q_finalize_elf(ctx, out_p) == 0 { return 1; } return 0; }
+    if m_finalize_elf(ctx, out_p) == 0 { return 1; }
+    return 0;
 }

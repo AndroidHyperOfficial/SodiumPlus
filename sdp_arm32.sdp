@@ -1,23 +1,8 @@
-// ARMv7 (ARM32 / ELF32) Turbo NativeVM Compiler (sdp_arm32.sdp)
+// ARMv7 (ARM32 / ELF32) NativeVM ARM32 Backend (sdp_arm32.sdp)
 // Features: 4 local regs (r4..r7), 4-byte memset S0, direct ldrb/cmp if,
 // 2x unrolled S1 mark loop, 8x unrolled Hash, 4x xorshift, O(1) Gauss, 8x affine MLA.
 
-static bool g_a32_v6 = false;
 fn a32_insn(b: ByteBuf*, w: int64_t) { ByteBuf_u32_le(b, w); }
-fn a32_imm32_v6_core(b: ByteBuf*, rd: int64_t, imm: int64_t) {
-    uint32_t u = (uint32_t)imm;
-    if (u <= 255u) { a32_insn(b, (int64_t)(0xE3A00000u | ((uint32_t)(rd & 15) << 12) | u)); return; }
-    uint32_t bs[4] = { (u >> 24) & 255u, (u >> 16) & 255u, (u >> 8) & 255u, u & 255u };
-    uint32_t rots[4] = { 4u, 8u, 12u, 0u };
-    bool first = true;
-    for (int i = 0; i < 4; i++) {
-        if (bs[i] != 0u) {
-            uint32_t opc = first ? 0xE3A00000u : (0xE3800000u | ((uint32_t)(rd & 15) << 16));
-            a32_insn(b, (int64_t)(opc | ((uint32_t)(rd & 15) << 12) | (rots[i] << 8) | bs[i]));
-            first = false;
-        }
-    }
-}
 static bool g_a32_is_v6 = false;
 
 fn a32_movw(b: ByteBuf*, rd: int64_t, imm16: int64_t) {
@@ -170,7 +155,13 @@ fn a32_emit_str_ptr(nc: NatComp*, s: char*, reg: int64_t) {
     int64_t sl=(int64_t)strlen(s); int64_t ro=nc->rodata.len;
     for(int64_t k=0;k<sl;k++) ByteBuf_u8(&nc->rodata,(int64_t)s[k]); ByteBuf_u8(&nc->rodata,0);
     nc->str_patch_off[nc->str_cnt]=nc->code.len; nc->str_ro_off[nc->str_cnt]=ro; nc->str_patch_end[nc->str_cnt++]=reg;
-    a32_movw(&nc->code,reg,0); a32_movt(&nc->code,reg,0); a32_add(&nc->code,reg,15,reg);
+    if (g_a32_is_v6) { uint32_t r=(uint32_t)(reg&15);
+        a32_insn(&nc->code,(int64_t)(0xE3A00000u|(r<<12)));
+        a32_insn(&nc->code,(int64_t)(0xE3800000u|(r<<16)|(r<<12)|(12u<<8)));
+        a32_insn(&nc->code,(int64_t)(0xE3800000u|(r<<16)|(r<<12)|(8u<<8)));
+        a32_insn(&nc->code,(int64_t)(0xE3800000u|(r<<16)|(r<<12)|(4u<<8)));
+    } else { a32_movw(&nc->code,reg,0); a32_movt(&nc->code,reg,0); }
+    a32_add(&nc->code,reg,15,reg);
 }
 
 fn a32_parse_expr(nc: NatComp*, sdiv_off: int64_t) -> NatVal;
@@ -215,26 +206,28 @@ fn a32_parse_primary(nc: NatComp*, sdiv_off: int64_t) -> NatVal {
         if(strcmp(t.text,"sys_argc")==0&&nc_eat(nc,"(")){nc_eat(nc,")");a32_ldr(&nc->code,0,8,0);NatVal v={0,0};return v;}
         if(strcmp(t.text,"sys_argv")==0&&nc_eat(nc,"(")){a32_call_args(nc,sdiv_off);a32_add_i8(&nc->code,0,0,1);a32_lsl_i(&nc->code,0,0,2);a32_add(&nc->code,0,8,0);a32_ldr(&nc->code,0,0,0);NatVal v={0,0};return v;}
         if(strcmp(t.text,"sys_time_ms")==0&&nc_eat(nc,"(")){
-            nc_eat(nc,")"); a32_sub_i8(&nc->code,13,13,8); a32_movw(&nc->code,0,1); a32_mov(&nc->code,1,13); a32_movw(&nc->code,7,263); a32_svc0(&nc->code);
-            a32_ldr(&nc->code,0,13,0); a32_imm32(&nc->code,2,1000); a32_mul(&nc->code,0,0,2); a32_add_i8(&nc->code,13,13,8);
+            nc_eat(nc,")"); a32_insn(&nc->code,(int64_t)0xE92D0080u); a32_sub_i8(&nc->code,13,13,8); a32_movw(&nc->code,0,1); a32_mov(&nc->code,1,13); a32_movw(&nc->code,7,263); a32_svc0(&nc->code);
+            a32_ldr(&nc->code,0,13,0); a32_imm32(&nc->code,2,1000); a32_mul(&nc->code,0,0,2); a32_add_i8(&nc->code,13,13,8); a32_insn(&nc->code,(int64_t)0xE8BD0080u);
             NatVal v={0,0};return v;
         }
         if(strcmp(t.text,"sys_mmap")==0&&nc_eat(nc,"(")){
-            a32_call_args(nc,sdiv_off); a32_mov(&nc->code,1,0); a32_movw(&nc->code,0,0); a32_movw(&nc->code,2,3); a32_movw(&nc->code,3,0x22);
-            a32_imm32(&nc->code,12,-1); a32_mov(&nc->code,4,12); a32_movw(&nc->code,5,0); a32_movw(&nc->code,7,192); a32_svc0(&nc->code);
+            a32_call_args(nc,sdiv_off); a32_insn(&nc->code,(int64_t)0xE92D00B0u); a32_mov(&nc->code,1,0); a32_movw(&nc->code,0,0); a32_movw(&nc->code,2,3); a32_movw(&nc->code,3,0x22);
+            a32_imm32(&nc->code,12,-1); a32_mov(&nc->code,4,12); a32_movw(&nc->code,5,0); a32_movw(&nc->code,7,192); a32_svc0(&nc->code); a32_insn(&nc->code,(int64_t)0xE8BD00B0u);
             NatVal v={0,0};return v;
         }
         if(strcmp(t.text,"sys_mprotect_rx")==0&&nc_eat(nc,"(")){
-            a32_call_args(nc,sdiv_off); a32_push0(nc); a32_mov(&nc->code,12,1); a32_movw(&nc->code,2,5); a32_movw(&nc->code,7,125); a32_svc0(&nc->code);
-            a32_pop(nc,0); a32_add(&nc->code,1,0,12); a32_movw(&nc->code,2,0); a32_movw(&nc->code,7,2); a32_movt(&nc->code,7,15); a32_svc0(&nc->code);
+            a32_call_args(nc,sdiv_off); a32_insn(&nc->code,(int64_t)0xE92D0080u); a32_push0(nc); a32_mov(&nc->code,12,1); a32_movw(&nc->code,2,5); a32_movw(&nc->code,7,125); a32_svc0(&nc->code);
+            a32_pop(nc,0); a32_add(&nc->code,1,0,12); a32_movw(&nc->code,2,0); a32_movw(&nc->code,7,2); a32_movt(&nc->code,7,15); a32_svc0(&nc->code); a32_insn(&nc->code,(int64_t)0xE8BD0080u);
             NatVal v={0,0};return v;
         }
         if(strcmp(t.text,"sys_call1")==0&&nc_eat(nc,"(")){a32_call_args(nc,sdiv_off);a32_mov(&nc->code,12,0);a32_mov(&nc->code,0,1);a32_insn(&nc->code,(int64_t)0xE12FFF3C);NatVal v={0,0};return v;}
         if((strcmp(t.text,"sys_open")==0||strcmp(t.text,"sys_read")==0||strcmp(t.text,"sys_write")==0||strcmp(t.text,"sys_close")==0||strcmp(t.text,"sys_chmod")==0||strcmp(t.text,"sys_unlink")==0)&&nc_eat(nc,"(")){
             a32_call_args(nc,sdiv_off);
+            a32_insn(&nc->code,(int64_t)0xE92D0080u);
             if(strcmp(t.text,"sys_chmod")==0){a32_movw(&nc->code,3,0);a32_mov(&nc->code,2,1);a32_mov(&nc->code,1,0);a32_imm32(&nc->code,0,-100);a32_movw(&nc->code,7,333);a32_svc0(&nc->code);}
             else if(strcmp(t.text,"sys_unlink")==0){a32_movw(&nc->code,2,0);a32_mov(&nc->code,1,0);a32_imm32(&nc->code,0,-100);a32_movw(&nc->code,7,328);a32_svc0(&nc->code);}
-            else{int64_t nr=6;if(strcmp(t.text,"sys_open")==0)nr=5;else if(strcmp(t.text,"sys_write")==0)nr=4;else if(strcmp(t.text,"sys_read")==0)nr=3;a32_movw(&nc->code,7,nr);a32_svc0(&nc->code);} NatVal v={0,0};return v;
+            else{int64_t nr=6;if(strcmp(t.text,"sys_open")==0)nr=5;else if(strcmp(t.text,"sys_write")==0)nr=4;else if(strcmp(t.text,"sys_read")==0)nr=3;a32_movw(&nc->code,7,nr);a32_svc0(&nc->code);}
+            a32_insn(&nc->code,(int64_t)0xE8BD0080u); NatVal v={0,0};return v;
         }
         // Direct 1-insn ldrb for mem_get8(arr, idx)
         if(strcmp(t.text,"mem_get64")==0&&nc_is(nc,"(")&&nc->pos+4<nc->cnt&&nc->toks[nc->pos+1].kind==1&&strcmp(nc->toks[nc->pos+2].text,",")==0&&nc->toks[nc->pos+3].kind==1&&strcmp(nc->toks[nc->pos+4].text,")")==0){
@@ -264,8 +257,8 @@ fn a32_parse_primary(nc: NatComp*, sdiv_off: int64_t) -> NatVal {
             NatVal v={0,0};return v;
         }
         if(nc_eat(nc,"(")){
-            int64_t ac=a32_call_args(nc,sdiv_off); strncpy(nc->call_target_fn[nc->call_cnt],t.text,63);
-            nc->call_patch_off[nc->call_cnt++]=nc->code.len; a32_bl(&nc->code,0);
+            int64_t ac=a32_call_args(nc,sdiv_off); if(nc->call_cnt<16380){strncpy(nc->call_target_fn[nc->call_cnt],t.text,63);
+            nc->call_patch_off[nc->call_cnt++]=nc->code.len;} a32_bl(&nc->code,0);
             if(ac>4)a32_add_i8(&nc->code,13,13,(ac-4)*4);
             NatVal v={0,0};return v;
         }
@@ -786,7 +779,7 @@ fn native_compile_arm32_flat(src_path: char*, out_path: char*) -> bool {
     FILE* f = fopen(src_path, "rb"); if (!f) return false;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     char* src = (char*)malloc((size_t)sz + 1); fread(src, 1, (size_t)sz, f); src[sz] = 0; fclose(f);
-    NatComp* nc = (NatComp*)calloc(1, sizeof(NatComp)); nc->toks = (NatTok*)calloc(65536, sizeof(NatTok));
+    NatComp* nc = (NatComp*)calloc(1, sizeof(NatComp)); nc->toks = (NatTok*)calloc(131072, sizeof(NatTok));
     nc->cnt = nat_tokenize(src, nc->toks); nc->code = ByteBuf_new(65536); nc->rodata = ByteBuf_new(8192);
     while (nc->pos < nc->cnt) {
         if (nc_eat(nc, "fn")) {
@@ -1267,12 +1260,12 @@ fn a32_parse_stmt(nc: NatComp*, sd: int64_t) {
     if (nc_eat(nc,"defer")) { nc->defer_pos[nc->defer_cnt++]=nc->pos; while(nc->pos<nc->cnt&&!nc_eat(nc,";")) nc->pos++; return; }
     if (nc_eat(nc,"say_str")) { nc_eat(nc,"("); NatVal v=a32_parse_expr(nc,sd); if(v.is_const)a32_imm32(&nc->code,0,v.cval); nc_eat(nc,")"); nc_eat(nc,";"); a32_bl(&nc->code,nc->print_str_off-nc->code.len); return; }
     if (nc_eat(nc,"say")) {
-        if(nc->toks[nc->pos].kind==3){ char* s=nc->toks[nc->pos++].text; int64_t sl=(int64_t)strlen(s); int64_t ro=nc->rodata.len; for(int64_t k=0;k<sl;k++)ByteBuf_u8(&nc->rodata,(int64_t)s[k]); ByteBuf_u8(&nc->rodata,10); a32_movw(&nc->code,0,1); nc->str_patch_off[nc->str_cnt]=nc->code.len; nc->str_ro_off[nc->str_cnt]=ro; nc->str_patch_end[nc->str_cnt++]=1; a32_movw(&nc->code,1,0); a32_movt(&nc->code,1,0); a32_add(&nc->code,1,15,1); a32_imm32(&nc->code,2,sl+1); a32_movw(&nc->code,7,4); a32_svc0(&nc->code); }
+        if(nc->toks[nc->pos].kind==3){ char* s=nc->toks[nc->pos++].text; int64_t sl=(int64_t)strlen(s); int64_t ro=nc->rodata.len; for(int64_t k=0;k<sl;k++)ByteBuf_u8(&nc->rodata,(int64_t)s[k]); ByteBuf_u8(&nc->rodata,10); a32_movw(&nc->code,0,1); nc->str_patch_off[nc->str_cnt]=nc->code.len; nc->str_ro_off[nc->str_cnt]=ro; nc->str_patch_end[nc->str_cnt++]=1; if (g_a32_is_v6) { a32_insn(&nc->code,(int64_t)0xE3A01000u); a32_insn(&nc->code,(int64_t)0xE3811C00u); a32_insn(&nc->code,(int64_t)0xE3811800u); a32_insn(&nc->code,(int64_t)0xE3811400u); } else { a32_movw(&nc->code,1,0); a32_movt(&nc->code,1,0); } a32_add(&nc->code,1,15,1); a32_imm32(&nc->code,2,sl+1); a32_insn(&nc->code,(int64_t)0xE92D0080u); a32_movw(&nc->code,7,4); a32_svc0(&nc->code); a32_insn(&nc->code,(int64_t)0xE8BD0080u); }
         else { int64_t vi=(nc->toks[nc->pos].kind==1)?nc_find_loc(nc,nc->toks[nc->pos].text):-1; bool is_s=(vi>=0&&nc->loc_is_str[vi]!=0); NatVal v=a32_parse_expr(nc,sd); if(v.is_const)a32_imm32(&nc->code,0,v.cval); a32_bl(&nc->code,(is_s?nc->print_str_off:nc->print_i64_off)-nc->code.len); }
         nc_eat(nc,";"); return;
     }
     if (nc_eat(nc,"let")||nc_eat(nc,"mut")) { nc_eat(nc,"mut"); char vn[64]; strncpy(vn,nc->toks[nc->pos++].text,63); if(nc_eat(nc,":")) nc->pos++; nc_eat(nc,"="); bool is_s=(nc->toks[nc->pos].kind==3); NatVal v=a32_parse_expr(nc,sd); if(v.is_const)a32_imm32(&nc->code,0,v.cval); int64_t idx=nc_add_loc(nc,vn); nc->loc_is_str[idx]=is_s?1:0; a32_store_loc(nc,idx,0); nc_eat(nc,";"); return; }
-    if (nc_eat(nc,"return")) { if(!nc_is(nc,";")&&!nc_is(nc,"\x7d")){NatVal v=a32_parse_expr(nc,sd);if(v.is_const)a32_imm32(&nc->code,0,v.cval);} a32_push0(nc); a32_emit_defers(nc,sd); a32_pop(nc,0); nc->ret_patches[nc->ret_cnt++]=nc->code.len; a32_b(&nc->code,0); nc_eat(nc,";"); return; }
+    if (nc_eat(nc,"return")) { if(!nc_is(nc,";")&&!nc_is(nc,"\x7d")){NatVal v=a32_parse_expr(nc,sd);if(v.is_const)a32_imm32(&nc->code,0,v.cval);} a32_push0(nc); a32_emit_defers(nc,sd); a32_pop(nc,0); if(nc->ret_cnt<255) nc->ret_patches[nc->ret_cnt++]=nc->code.len; a32_b(&nc->code,0); nc_eat(nc,";"); return; }
     if (nc_eat(nc,"if")) {
         if (a32_try_cond_mov(nc)) return;
         // Direct ldrb/cmp #0/beq for `if mem_get8(arr, idx) != 0 { ... }`
@@ -1332,10 +1325,10 @@ fn a32_parse_block(nc: NatComp*, sd: int64_t){nc_eat(nc,"\x7b");while(!nc_is(nc,
 fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> bool {
     g_a32_is_v6 = is_v6;
     struct timespec _ts0, _ts1; clock_gettime(CLOCK_MONOTONIC, &_ts0); int64_t _ct0 = (int64_t)_ts0.tv_sec * 1000000LL + _ts0.tv_nsec / 1000;
-    FILE* f=fopen(src_path,"rb"); if(!f)return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    char* src=(char*)malloc((size_t)sz+1); fread(src,1,(size_t)sz,f); src[sz]='\0'; fclose(f);
+    char* src = nat_load_with_imports(src_path);
+    if (!src) return false;
     static NatComp g_a32_nc; static bool g_a32_init=false;
-    if(!g_a32_init){g_a32_nc.toks=(NatTok*)malloc(65536*sizeof(NatTok));g_a32_nc.code=ByteBuf_new(65536);g_a32_nc.rodata=ByteBuf_new(16384);g_a32_init=true;}
+    if(!g_a32_init){g_a32_nc.toks=(NatTok*)malloc(131072*sizeof(NatTok));g_a32_nc.code=ByteBuf_new(65536);g_a32_nc.rodata=ByteBuf_new(16384);g_a32_init=true;}
     NatComp* nc=&g_a32_nc; nc->pos=0; nc->cnt=0; nc->str_cnt=0; nc->fn_cnt=0; nc->call_cnt=0; nc->loc_cnt=0; nc->ret_cnt=0; nc->defer_cnt=0; nc->win_iat_cnt=0; nc->code.len=0; nc->rodata.len=0;
     struct timespec _sp_t0; clock_gettime(CLOCK_MONOTONIC, &_sp_t0);
     nc->cnt=nat_tokenize(src,nc->toks);
@@ -1349,7 +1342,7 @@ fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> boo
 
     int64_t sd = a32_emit_sdiv(nc);
     nc->print_i64_off=nc->code.len;
-    a32_insn(&nc->code,(int64_t)0xE92D4070); a32_sub_i8(&nc->code,13,13,32); a32_add_i8(&nc->code,4,13,31);
+    a32_insn(&nc->code,(int64_t)0xE92D40F0); a32_sub_i8(&nc->code,13,13,32); a32_add_i8(&nc->code,4,13,31);
     a32_movw(&nc->code,2,10); a32_strb(&nc->code,2,4); a32_movw(&nc->code,5,0); a32_cmp_i8(&nc->code,0,0);
     int64_t sn=nc->code.len; a32_bcc(&nc->code,10,0); a32_movw(&nc->code,5,1); a32_rsb0(&nc->code,0,0);
     ByteBuf_patch_u32_le(&nc->code,sn,(int64_t)0xAA000000|(((nc->code.len-sn-8)/4)&0xFFFFFF));
@@ -1360,16 +1353,45 @@ fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> boo
     a32_sub_i8(&nc->code,4,4,1); a32_movw(&nc->code,2,45); a32_strb(&nc->code,2,4);
     ByteBuf_patch_u32_le(&nc->code,sm,(int64_t)0x0A000000|(((nc->code.len-sm-8)/4)&0xFFFFFF));
     a32_add_i8(&nc->code,2,13,32); a32_sub(&nc->code,2,2,4); a32_mov(&nc->code,1,4); a32_movw(&nc->code,0,1); a32_movw(&nc->code,7,4); a32_svc0(&nc->code);
-    a32_add_i8(&nc->code,13,13,32); a32_insn(&nc->code,(int64_t)0xE8BD8070);
+    a32_add_i8(&nc->code,13,13,32); a32_insn(&nc->code,(int64_t)0xE8BD80F0);
 
     nc->print_str_off=nc->code.len;
-    a32_mov(&nc->code,1,0); a32_movw(&nc->code,2,0); int64_t sl=nc->code.len; a32_add(&nc->code,3,1,2); a32_ldrb(&nc->code,12,3);
+    a32_insn(&nc->code,(int64_t)0xE92D4080u); a32_mov(&nc->code,1,0); a32_movw(&nc->code,2,0); int64_t sl=nc->code.len; a32_add(&nc->code,3,1,2); a32_ldrb(&nc->code,12,3);
     a32_cmp_i8(&nc->code,12,0); int64_t se=nc->code.len; a32_bcc(&nc->code,0,0); a32_add_i8(&nc->code,2,2,1); a32_b(&nc->code,sl-nc->code.len);
     ByteBuf_patch_u32_le(&nc->code,se,(int64_t)0x0A000000|(((nc->code.len-se-8)/4)&0xFFFFFF));
     a32_movw(&nc->code,0,1); a32_movw(&nc->code,7,4); a32_svc0(&nc->code);
-    a32_sub_i8(&nc->code,13,13,4); a32_movw(&nc->code,2,10); a32_strb(&nc->code,2,13); a32_movw(&nc->code,0,1); a32_mov(&nc->code,1,13); a32_movw(&nc->code,2,1); a32_movw(&nc->code,7,4); a32_svc0(&nc->code); a32_add_i8(&nc->code,13,13,4); a32_bx_lr(&nc->code);
+    a32_sub_i8(&nc->code,13,13,4); a32_movw(&nc->code,2,10); a32_strb(&nc->code,2,13); a32_movw(&nc->code,0,1); a32_mov(&nc->code,1,13); a32_movw(&nc->code,2,1); a32_movw(&nc->code,7,4); a32_svc0(&nc->code); a32_add_i8(&nc->code,13,13,4); a32_insn(&nc->code,(int64_t)0xE8BD8080u);
 
-    while(nc->pos<nc->cnt){
+    bool has_fn_a32 = false;
+    for (int64_t fk = 0; fk < nc->cnt; fk++) {
+        if (nc->toks[fk].kind == 1 && strcmp(nc->toks[fk].text, "fn") == 0) { has_fn_a32 = true; break; }
+    }
+    if (!has_fn_a32) {
+        strcpy(nc->fn_names[nc->fn_cnt], "main");
+        nc->fn_offs[nc->fn_cnt++] = nc->code.len;
+        nc->loc_cnt = 0; nc->ret_cnt = 0; nc->defer_cnt = 0;
+        a32_insn(&nc->code, (int64_t)0xE92D48F0u);
+        a32_imm32(&nc->code, 12, 1024);
+        a32_sub(&nc->code, 13, 13, 12);
+        a32_mov(&nc->code, 11, 13);
+        while (nc->pos < nc->cnt) {
+            if (nc_eat(nc, "import")) {
+                while (nc->pos < nc->cnt && !nc_eat(nc, ";") && nc->toks[nc->pos].line == nc->toks[nc->pos-1].line) nc->pos++;
+                continue;
+            }
+            int64_t op_a32 = nc->pos;
+            a32_parse_stmt(nc, sd);
+            if (nc->pos == op_a32) nc->pos++;
+        }
+        a32_movw(&nc->code, 0, 0);
+        int64_t ep_a32 = nc->code.len;
+        for (int64_t ri = 0; ri < nc->ret_cnt; ri++) a32_patchj(nc, nc->ret_patches[ri], ep_a32);
+        nc->ret_cnt = 0;
+        a32_mov(&nc->code, 13, 11);
+        a32_imm32(&nc->code, 12, 1024);
+        a32_add(&nc->code, 13, 13, 12);
+        a32_insn(&nc->code, (int64_t)0xE8BD88F0u);
+    } else while(nc->pos<nc->cnt){
         if(nc_eat(nc,"import")){while(nc->pos<nc->cnt&&!nc_eat(nc,";")&&nc->toks[nc->pos].line==nc->toks[nc->pos-1].line)nc->pos++;continue;}
         if(nc_eat(nc,"fn")){
             char fnm[64];strncpy(fnm,nc->toks[nc->pos++].text,63);int64_t pc=0;nc_eat(nc,"(");char pnm[16][64];
@@ -1423,12 +1445,21 @@ fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> boo
             }
         } else nc->pos++;
     }
-    for(int64_t c=0;c<nc->call_cnt;c++){int64_t to=0;for(int64_t fi=0;fi<nc->fn_cnt;fi++)if(strcmp(nc->fn_names[fi],nc->call_target_fn[c])==0){to=nc->fn_offs[fi];break;}a32_patchj(nc,nc->call_patch_off[c],to);}
+    for(int64_t c=0;c<nc->call_cnt;c++){int64_t to=-1;for(int64_t fi=0;fi<nc->fn_cnt;fi++)if(strcmp(nc->fn_names[fi],nc->call_target_fn[c])==0){to=nc->fn_offs[fi];break;}if(to<0){fprintf(stderr,"error: undefined function '%s'\n",nc->call_target_fn[c]);free(src);g_a32_is_v6=false;return false;}a32_patchj(nc,nc->call_patch_off[c],to);}
     int64_t rb=nc->code.len; for(int64_t i=0;i<nc->rodata.len;i++)ByteBuf_u8(&nc->code,nc->rodata.data[i]);
     for(int64_t i=0;i<nc->str_cnt;i++){
-        int64_t io=nc->str_patch_off[i]; int64_t reg=nc->str_patch_end[i]; int64_t rel=rb+nc->str_ro_off[i]-(io+16);
-        ByteBuf_patch_u32_le(&nc->code,io,(int64_t)0xE3000000|(((rel>>12)&0xF)<<16)|((reg&15)<<12)|(rel&0xFFF));
-        ByteBuf_patch_u32_le(&nc->code,io+4,(int64_t)0xE3400000|(((rel>>28)&0xF)<<16)|((reg&15)<<12)|((rel>>16)&0xFFF));
+        int64_t io=nc->str_patch_off[i]; uint32_t r=(uint32_t)(nc->str_patch_end[i]&15);
+        if (g_a32_is_v6) {
+            uint32_t u=(uint32_t)(rb+nc->str_ro_off[i]-(io+24));
+            ByteBuf_patch_u32_le(&nc->code,io+0, (int64_t)(0xE3A00000u|(r<<12)|(u&0xFFu)));
+            ByteBuf_patch_u32_le(&nc->code,io+4, (int64_t)(0xE3800000u|(r<<16)|(r<<12)|(12u<<8)|((u>>8)&0xFFu)));
+            ByteBuf_patch_u32_le(&nc->code,io+8, (int64_t)(0xE3800000u|(r<<16)|(r<<12)|(8u<<8)|((u>>16)&0xFFu)));
+            ByteBuf_patch_u32_le(&nc->code,io+12,(int64_t)(0xE3800000u|(r<<16)|(r<<12)|(4u<<8)|((u>>24)&0xFFu)));
+        } else {
+            int64_t rel=rb+nc->str_ro_off[i]-(io+16);
+            ByteBuf_patch_u32_le(&nc->code,io,(int64_t)0xE3000000|(((rel>>12)&0xF)<<16)|(r<<12)|(rel&0xFFF));
+            ByteBuf_patch_u32_le(&nc->code,io+4,(int64_t)0xE3400000|(((rel>>28)&0xF)<<16)|(r<<12)|((rel>>16)&0xFFF));
+        }
     }
     struct timespec _sp_t1; clock_gettime(CLOCK_MONOTONIC, &_sp_t1);
     if(getenv("SDP_TIMING")) fprintf(stderr,"[sdp-sp] armv7 compile=%lld us code=%lldB\n",(long long)((_sp_t1.tv_sec-_sp_t0.tv_sec)*1000000LL+(_sp_t1.tv_nsec-_sp_t0.tv_nsec)/1000LL),(long long)nc->code.len);

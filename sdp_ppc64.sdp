@@ -1,4 +1,4 @@
-// 64-bit PowerPC (ppc64le ELFv2) Turbo NativeVM JIT + Loop Optimizer (arch_id = 5)
+// 64-bit PowerPC (ppc64le ELFv2) PPC64LE NativeVM JIT Backend (arch_id = 5)
 // 12 promoted callee-saved GPRs (r15..r26), direct reg ALU, fused CMP+BR (0x36..0x38), CTR/bdnz.
 fn p64_pr(vr: int64_t) -> int64_t { if (vr >= 0 && vr < 12) return 15 + vr; return -1; }
 fn p64_mr(b: ByteBuf*, rd: int64_t, rs: int64_t) {

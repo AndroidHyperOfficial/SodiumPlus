@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/wait.h>
 
 // ==========================================
 // 1. Strings & Interpolation
@@ -70,8 +72,8 @@ fn sdp_print_bool(v: bool) { printf("%s\n", v ? "true" : "false"); }
 // ==========================================
 // 2. Collections: IntList, StringList & Map
 // ==========================================
-typedef int64_t (*JppMapFn)(int64_t);
-typedef bool (*JppFilterFn)(int64_t);
+typedef int64_t (*SdpMapFn)(int64_t);
+typedef bool (*SdpFilterFn)(int64_t);
 
 struct IntList {
     items: int64_t*,
@@ -101,13 +103,13 @@ impl IntList {
         return self.items[idx];
     }
 
-    fn map(self, f: JppMapFn) -> IntList {
+    fn map(self, f: SdpMapFn) -> IntList {
         let out = IntList_new();
         for (int64_t i = 0; i < self.len; i++) IntList_push(&out, f(self.items[i]));
         return out;
     }
 
-    fn filter(self, f: JppFilterFn) -> IntList {
+    fn filter(self, f: SdpFilterFn) -> IntList {
         let out = IntList_new();
         for (int64_t i = 0; i < self.len; i++) {
             if (f(self.items[i])) IntList_push(&out, self.items[i]);
@@ -142,46 +144,35 @@ impl StringList {
     }
 }
 
-struct Map {
-    keys: char*[256],
-    vals: char*[256],
-    len: int64_t,
+static uint64_t sdp_fnv1a(const char* s) {
+    uint64_t h=14695981039346656037ULL; while(s&&*s){h^=(uint8_t)(*s++);h*=1099511628211ULL;} return h;
 }
-
+struct Map { keys: char*[1024], vals: char*[1024], len: int64_t, }
 impl Map {
-    fn new() -> Map {
-        Map m;
-        memset(&m, 0, sizeof(Map));
-        return m;
-    }
-
+    fn new() -> Map { Map m; memset(&m,0,sizeof(Map)); return m; }
     fn set(self, k: char*, v: char*) {
-        for (int64_t i = 0; i < self.len; i++) {
-            if (strcmp(self.keys[i], k) == 0) {
-                free(self.vals[i]);
-                self.vals[i] = strdup(v);
-                return;
-            }
-        }
-        if (self.len < 256) {
-            self.keys[self.len] = strdup(k);
-            self.vals[self.len] = strdup(v);
-            self.len++;
+        if (!k) return; uint64_t idx = sdp_fnv1a(k) & 1023ULL;
+        for (int64_t p=0; p<1024; p++) {
+            uint64_t sl=(idx+(uint64_t)p)&1023ULL;
+            if (!self.keys[sl]) { self.keys[sl]=strdup(k); self.vals[sl]=strdup(v?v:""); self.len++; return; }
+            if (strcmp(self.keys[sl],k)==0) { free(self.vals[sl]); self.vals[sl]=strdup(v?v:""); return; }
         }
     }
-
     fn get(self, k: char*) -> char* {
-        for (int64_t i = 0; i < self.len; i++) {
-            if (strcmp(self.keys[i], k) == 0) return self.vals[i];
-        }
-        return "";
+        if (!k) return ""; uint64_t idx = sdp_fnv1a(k) & 1023ULL;
+        for (int64_t p=0; p<1024; p++) {
+            uint64_t sl=(idx+(uint64_t)p)&1023ULL;
+            if (!self.keys[sl]) return "";
+            if (strcmp(self.keys[sl],k)==0) return self.vals[sl];
+        } return "";
     }
-
     fn has(self, k: char*) -> bool {
-        for (int64_t i = 0; i < self.len; i++) {
-            if (strcmp(self.keys[i], k) == 0) return true;
-        }
-        return false;
+        if (!k) return false; uint64_t idx = sdp_fnv1a(k) & 1023ULL;
+        for (int64_t p=0; p<1024; p++) {
+            uint64_t sl=(idx+(uint64_t)p)&1023ULL;
+            if (!self.keys[sl]) return false;
+            if (strcmp(self.keys[sl],k)==0) return true;
+        } return false;
     }
 }
 
@@ -326,26 +317,33 @@ fn json_parse(raw: char*) -> Map {
 
 fn json_stringify(m: Map) -> String {
     char buf[8192]; strcpy(buf, "\x7b");
-    for (int64_t i = 0; i < m.len; i++) {
+    bool first = true;
+    for (int64_t i = 0; i < 1024; i++) {
+        if (!m.keys[i]) continue;
         char pair[512];
-        snprintf(pair, sizeof(pair), "%s\"%s\":\"%s\"", i > 0 ? "," : "", m.keys[i], m.vals[i]);
+        snprintf(pair, sizeof(pair), "%s\"%s\":\"%s\"", first ? "" : ",", m.keys[i], m.vals[i]);
+        first = false;
         strncat(buf, pair, sizeof(buf) - strlen(buf) - 2);
     }
     strcat(buf, "\x7d");
     return String_from(buf);
 }
 
-fn http_get(url: char*) -> String {
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "curl -fsSL \"%s\"", url);
-    return sh(cmd);
+static String sdp_exec_capture(char* const argv[]) {
+    int pfd[2]; if (pipe(pfd) != 0) return String_from("");
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]); dup2(pfd[1], STDOUT_FILENO); close(pfd[1]);
+        int dn = open("/dev/null", O_WRONLY); if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        execvp(argv[0], argv); _exit(127);
+    }
+    close(pfd[1]); char* out = (char*)calloc(65536, 1); size_t tot = 0; ssize_t n;
+    while (tot < 65535 && (n = read(pfd[0], out+tot, 65535-tot)) > 0) tot += (size_t)n;
+    close(pfd[0]); int st = 0; if (pid > 0) waitpid(pid, &st, 0);
+    String s = { out, (int64_t)tot }; return s;
 }
-
-fn http_post(url: char*, body: char*) -> String {
-    char cmd[2048];
-    snprintf(cmd, sizeof(cmd), "curl -fsSL -X POST -H 'Content-Type: application/json' -d '%s' \"%s\"", body, url);
-    return sh(cmd);
-}
+fn http_get(url: char*) -> String { char* av[4] = { "curl", "-fsSL", url, NULL }; return sdp_exec_capture(av); }
+fn http_post(url: char*, body: char*) -> String { char* av[10] = { "curl", "-fsSL", "-X", "POST", "-H", "Content-Type: application/json", "-d", body, url, NULL }; return sdp_exec_capture(av); }
 
 struct Channel {
     queue: int64_t[256],
@@ -537,4 +535,60 @@ impl ByteBuf {
         chmod(path, 0755);
         return true;
     }
+}
+
+// ==========================================
+// 7. String, File, Env & CSPRNG Helpers
+// ==========================================
+fn str_starts_with(s: char*, prefix: char*) -> bool {
+    if (!s || !prefix) return false;
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+fn str_ends_with(s: char*, suffix: char*) -> bool {
+    if (!s || !suffix) return false;
+    size_t sl = strlen(s); size_t xl = strlen(suffix);
+    if (xl > sl) return false;
+    return strcmp(s + sl - xl, suffix) == 0;
+}
+
+fn str_trim(s: char*) -> String {
+    if (!s) return String_from("");
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) return String_from("");
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    String out = { buf, (int64_t)len };
+    return out;
+}
+
+fn file_exists(path: char*) -> bool {
+    if (!path) return false;
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+fn file_size(path: char*) -> int64_t {
+    if (!path) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+fn env_get(name: char*, fallback: char*) -> char* {
+    if (!name) return fallback ? fallback : "";
+    char* v = getenv(name);
+    return v ? v : (fallback ? fallback : "");
+}
+
+fn rng_bytes(out: uint8_t*, len: int64_t) -> bool {
+    if (!out || len <= 0) return false;
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return false;
+    size_t got = fread(out, 1, (size_t)len, f);
+    fclose(f);
+    return (int64_t)got == len;
 }

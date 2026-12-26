@@ -1,5 +1,5 @@
 // SodiumPlus PowerPC 32-bit (PPC32) Big-Endian ELF32 + Multi-Pass IR Backend (sdp_ppc32.sdp)
-// 100% Zero-C Pure sodiumplus (self-host compatible). Target: Linux PPC32 (EM_PPC = 20, ELFDATA2MSB = 2).
+// Self-hosted backend. Target: Linux PPC32 (EM_PPC = 20, ELFDATA2MSB = 2).
 //
 // Register map:
 //   r0       = volatile/syscall nr (NEVER base in addi/lwz/stw!)
@@ -358,7 +358,7 @@ fn q_emit_affine8(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
     let l8 = ctx[5];
     q_mullw(ctx, r_x, r_x, 11);
     q_add(ctx, r_x, r_x, 12);
-    q_bdnz(ctx, l8 - ctx[5]);           // zero-overhead hardware loop!
+    q_bdnz(ctx, l8 - ctx[5]);           // hardware countdown loop
     q_patch_b(ctx, sk8, ctx[5]);
     q_cmpwi(ctx, 10, 0);
     let skt = q_bc(ctx, 0, 0);          // beq done
