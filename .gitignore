@@ -23,3 +23,4 @@ all_sdp_files.txt
 apply_and_rebuild.sh
 ship_websod_and_pure.sh
 fix_bench_and_test_all.sh
+build_apk/
