@@ -1172,6 +1172,7 @@ static void nat_append_file(const char* path, const char* base_dir) {
     size_t got = fread(src, 1, (size_t)sz, f);
     src[got] = '\0';
     fclose(f);
+    if (strncmp(src, "#include ", 9) == 0 || strstr(src, "\n#include ") != 0) { free(src); g_nat_imp_len = 0; return; }
 
     char* p = src;
     while (*p) {

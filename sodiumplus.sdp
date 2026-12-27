@@ -995,17 +995,67 @@ fn run_repl(void) {
         printf("> "); fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) break;
         line[strcspn(line, "\r\n")] = '\0';
-        if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) break;
-        if (line[0] == '\0') continue;
-        FILE* tmp = fopen(r_src, "w");
-        if (!tmp) continue;
-        if (strstr(line, "println") || strncmp(line, "say ", 4) == 0 || strchr(line, ';')) {
-            fprintf(tmp, "import sdp_std;\nfn main() \x7b\n    %s;\n\x7d\n", line);
-        } else {
-            fprintf(tmp, "import sdp_std;\nfn main() \x7b\n    println(%s);\n\x7d\n", line);
+        char* trim = line;
+        while (*trim == ' ' || *trim == '\t') trim++;
+        if (strcmp(trim, "exit") == 0 || strcmp(trim, "quit") == 0) break;
+        if (trim[0] == '\0') continue;
+
+        if (strncmp(trim, "fn ", 3) == 0 && !strchr(trim, 123)) {
+            printf("note: REPL runs one line at a time; include body in braces or put fn definitions in a .sdp file\n");
+            continue;
         }
-        fclose(tmp);
-        if (compile_sodiumplus_file(r_src, r_bin, "native", false, false)) system(r_bin);
+
+        size_t tlen = strlen(trim);
+        bool has_semi = (tlen > 0 && trim[tlen - 1] == ';');
+        bool is_say = (strncmp(trim, "say ", 4) == 0);
+        bool is_fn = (strncmp(trim, "fn ", 3) == 0);
+        bool is_stmt = (is_say || strncmp(trim, "let ", 4) == 0 || strncmp(trim, "mut ", 4) == 0 ||
+                        strncmp(trim, "if ", 3) == 0 || strncmp(trim, "while ", 6) == 0 ||
+                        strncmp(trim, "for ", 4) == 0 || strchr(trim, ';') != 0);
+        bool need_std = (strstr(trim, "println") != 0 || strstr(trim, "printf") != 0 ||
+                         strstr(trim, "File.") != 0 || strstr(trim, "Json.") != 0 ||
+                         strstr(trim, "Http.") != 0 || strstr(trim, "Map_") != 0 ||
+                         strstr(trim, "String_") != 0 || strstr(trim, "Time.") != 0);
+
+        // If user entered a bare expression (e.g. 20 + 22), check if it's purely native or needs std
+        bool compiled = false;
+        if (!need_std && !is_fn) {
+            FILE* tmp = fopen(r_src, "w");
+            if (tmp) {
+                fputs("fn main() -> int ", tmp); fputc(123, tmp); fputc('\n', tmp);
+                if (is_stmt) fprintf(tmp, "    %s%s\n", trim, has_semi ? "" : ";");
+                else         fprintf(tmp, "    say %s;\n", trim);
+                fputs("    return 0;\n", tmp); fputc(125, tmp); fputc('\n', tmp);
+                fclose(tmp);
+                // Only use fast native path if expression isn't a bare unknown word
+                bool bare_ident = true;
+                for (size_t k = 0; k < tlen; k++) {
+                    char ch = trim[k];
+                    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_')) { bare_ident = false; break; }
+                }
+                if (!bare_ident) {
+                    compiled = native_compile_file(r_src, r_bin, "native");
+                }
+            }
+        }
+        if (!compiled) {
+            FILE* tmp = fopen(r_src, "w");
+            if (!tmp) continue;
+            if (is_fn) {
+                fprintf(tmp, "import sdp_std;\n%s\n", trim);
+            } else if (is_stmt || strstr(trim, "println") != 0 || strstr(trim, "printf") != 0) {
+                fputs("import sdp_std;\nfn main() -> int ", tmp); fputc(123, tmp); fputc('\n', tmp);
+                fprintf(tmp, "    %s%s\n", trim, has_semi ? "" : ";");
+                fputs("    return 0;\n", tmp); fputc(125, tmp); fputc('\n', tmp);
+            } else {
+                fputs("import sdp_std;\nfn main() -> int ", tmp); fputc(123, tmp); fputc('\n', tmp);
+                fprintf(tmp, "    println(%s);\n", trim);
+                fputs("    return 0;\n", tmp); fputc(125, tmp); fputc('\n', tmp);
+            }
+            fclose(tmp);
+            compiled = compile_sdp_file(r_src, r_bin, "native", false, false);
+        }
+        if (compiled) system(r_bin);
         remove(r_src); remove(r_bin);
     }
 }
