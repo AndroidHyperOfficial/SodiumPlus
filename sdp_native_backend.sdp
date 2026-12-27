@@ -747,32 +747,42 @@ fn nat_try_turbo_while(nc: NatComp*, is_arm: bool) -> bool {
         if (is_arm) {
             nc_emit_load_loc(nc, 0, iv); a64_mov_imm64(b, 3, lim); a64_sub_rrr(b, 1, 3, 0);
             a64_cmp_imm(b, 1, 0); int64_t ska = b->len; a64_b_cond(b, 13, 0);
-            nc_emit_load_loc(nc, 0, xv); a64_insn(b, (int64_t)0x92400822); a64_insn(b, (int64_t)0xD343FC21);
-            a64_cmp_imm(b, 1, 0); int64_t sk8 = b->len; a64_b_cond(b, 0, 0);
-            a64_mov_imm64(b, 3, (int64_t)a8); a64_mov_imm64(b, 4, (int64_t)c8);
-            int64_t l8 = b->len; a64_insn(b, (int64_t)0x9B031000); a64_insn(b, (int64_t)0xF1000421);
-            a64_b_cond(b, 1, l8 - b->len); nc_patch_jump(nc, sk8, b->len);
-            a64_cmp_imm(b, 2, 0); int64_t skt = b->len; a64_b_cond(b, 0, 0);
-            a64_mov_imm64(b, 3, (int64_t)a1); a64_mov_imm64(b, 4, (int64_t)c1);
-            int64_t lt = b->len; a64_insn(b, (int64_t)0x9B031000); a64_insn(b, (int64_t)0xF1000442);
-            a64_b_cond(b, 1, lt - b->len); nc_patch_jump(nc, skt, b->len);
+            nc_emit_load_loc(nc, 0, xv);
+            a64_mov_imm64(b, 2, (int64_t)a1); a64_mov_imm64(b, 3, (int64_t)c1);
+            a64_movz(b, 4, 1, 0); a64_movz(b, 5, 0, 0);
+            int64_t lp = b->len;
+            a64_insn(b, (int64_t)0xF240003Fu); // tst x1, #1
+            int64_t skm = b->len; a64_b_cond(b, 0, 0);
+            a64_mul_rrr(b, 6, 5, 2); a64_add_rrr(b, 5, 6, 3);
+            a64_mul_rrr(b, 4, 4, 2);
+            nc_patch_jump(nc, skm, b->len);
+            a64_insn(b, (int64_t)0xD341FC21u); // lsr x1, x1, #1
+            int64_t skd = b->len; a64_cmp_imm(b, 1, 0); skd = b->len; a64_b_cond(b, 0, 0);
+            a64_mul_rrr(b, 6, 3, 2); a64_add_rrr(b, 3, 6, 3);
+            a64_mul_rrr(b, 2, 2, 2);
+            a64_b(b, lp - b->len);
+            nc_patch_jump(nc, skd, b->len);
+            a64_mul_rrr(b, 6, 0, 4); a64_add_rrr(b, 0, 6, 5);
             nc_emit_store_loc(nc, xv, 0); a64_mov_imm64(b, 3, lim); nc_emit_store_loc(nc, iv, 3); nc_patch_jump(nc, ska, b->len);
         } else {
             nc_emit_load_loc(nc, 0, iv); x64_mov_r_imm64(b, 8, lim); x64_mov_rr(b, 1, 8); x64_sub_rr(b, 1, 0);
             x64_cmp_r_imm32(b, 1, 0); ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t ska = b->len; ByteBuf_u32_le(b, 0);
             nc_emit_load_loc(nc, 0, xv);
-            x64_mov_rr(b, 2, 1); ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xE2); ByteBuf_u8(b, 7);
-            ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xE9); ByteBuf_u8(b, 3);
-            x64_cmp_r_imm32(b, 1, 0); int64_t sk8 = x64_jz_rel32(b);
-            x64_mov_r_imm64(b, 8, (int64_t)a8); x64_mov_r_imm64(b, 9, (int64_t)c8);
-            int64_t l8 = b->len; x64_imul_rr(b, 0, 8); x64_add_rr(b, 0, 9);
-            ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xE9); ByteBuf_u8(b, 1);
-            int64_t b8 = x64_jnz_rel32(b); nc_patch_jump(nc, b8, l8); nc_patch_jump(nc, sk8, b->len);
-            x64_cmp_r_imm32(b, 2, 0); int64_t skt = x64_jz_rel32(b);
-            x64_mov_r_imm64(b, 8, (int64_t)a1); x64_mov_r_imm64(b, 9, (int64_t)c1);
-            int64_t lt = b->len; x64_imul_rr(b, 0, 8); x64_add_rr(b, 0, 9);
-            ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xEA); ByteBuf_u8(b, 1);
-            int64_t bt = x64_jnz_rel32(b); nc_patch_jump(nc, bt, lt); nc_patch_jump(nc, skt, b->len);
+            x64_mov_r_imm64(b, 2, (int64_t)a1); x64_mov_r_imm64(b, 8, (int64_t)c1);
+            x64_mov_r_imm64(b, 9, 1); x64_mov_r_imm64(b, 10, 0);
+            int64_t lp = b->len;
+            ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0xF7); ByteBuf_u8(b, 0xC1); ByteBuf_u32_le(b, 1); // test rcx, 1
+            int64_t skm = x64_jz_rel32(b);
+            x64_imul_rr(b, 10, 2); x64_add_rr(b, 10, 8);
+            x64_imul_rr(b, 9, 2);
+            nc_patch_jump(nc, skm, b->len);
+            ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0xD1); ByteBuf_u8(b, 0xE9); // shr rcx, 1
+            int64_t skd = x64_jz_rel32(b);
+            x64_mov_rr(b, 11, 8); x64_imul_rr(b, 8, 2); x64_add_rr(b, 8, 11);
+            x64_imul_rr(b, 2, 2);
+            int64_t bj = x64_jmp_rel32(b); nc_patch_jump(nc, bj, lp);
+            nc_patch_jump(nc, skd, b->len);
+            x64_imul_rr(b, 0, 9); x64_add_rr(b, 0, 10);
             nc_emit_store_loc(nc, xv, 0); x64_mov_r_imm64(b, 8, lim); nc_emit_store_loc(nc, iv, 8); nc_patch_jump(nc, ska, b->len);
         }
         nc->pos = am + 10; return true;
@@ -910,8 +920,18 @@ fn nat_try_rot_while(nc: NatComp*) -> bool {
                 nc_emit_load_loc(nc, 0, iv);
                 if (b_const) a64_mov_imm64(b, 2, lim_c); else { nc_emit_load_loc(nc, 2, bv); if (is_le) a64_add_imm(b, 2, 2, 1); }
                 a64_sub_rrr(b, 1, 2, 0); a64_cmp_imm(b, 1, 0); int64_t sk = b->len; a64_b_cond(b, 13, 0);
-                int64_t top = b->len; nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc);
-                a64_sub_imm(b, 1, 1, 1); a64_insn(b, (int64_t)(0xB5000000u | (((uint32_t)((top - b->len) / 4) & 0x7FFFFu) << 5) | 1u));
+                a64_insn(b, (int64_t)0x92400822u); // and x2, x1, #7
+                a64_insn(b, (int64_t)0xD343FC21u); // lsr x1, x1, #3
+                a64_cmp_imm(b, 1, 0); int64_t sk8 = b->len; a64_b_cond(b, 0, 0);
+                int64_t top8 = b->len;
+                for (int64_t u = 0; u < 8; u++) { nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc); }
+                a64_sub_imm(b, 1, 1, 1); a64_insn(b, (int64_t)(0xB5000000u | (((uint32_t)((top8 - b->len) / 4) & 0x7FFFFu) << 5) | 1u));
+                nc_patch_jump(nc, sk8, b->len);
+                a64_cmp_imm(b, 2, 0); int64_t skt = b->len; a64_b_cond(b, 0, 0);
+                int64_t top1 = b->len;
+                nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc);
+                a64_sub_imm(b, 2, 2, 1); a64_insn(b, (int64_t)(0xB5000000u | (((uint32_t)((top1 - b->len) / 4) & 0x7FFFFu) << 5) | 2u));
+                nc_patch_jump(nc, skt, b->len);
                 if (b_const) a64_mov_imm64(b, 2, lim_c); else { nc_emit_load_loc(nc, 2, bv); if (is_le) a64_add_imm(b, 2, 2, 1); }
                 nc_emit_store_loc(nc, iv, 2); nc_patch_jump(nc, sk, b->len);
             } else {
@@ -919,9 +939,18 @@ fn nat_try_rot_while(nc: NatComp*) -> bool {
                 if (b_const) x64_mov_r_imm64(b, 1, lim_c); else { nc_emit_load_loc(nc, 1, bv); if (is_le) x64_add_r_imm32(b, 1, 1); }
                 x64_sub_rr(b, 1, 0); x64_cmp_r_imm32(b, 1, 0);
                 ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t sk = b->len; ByteBuf_u32_le(b, 0);
-                int64_t top = b->len; nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc);
+                x64_mov_rr(b, 2, 1); ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xE2); ByteBuf_u8(b, 7);
+                ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xE9); ByteBuf_u8(b, 3);
+                x64_cmp_r_imm32(b, 1, 0); int64_t sk8 = x64_jz_rel32(b);
+                int64_t top8 = b->len;
+                for (int64_t u = 0; u < 8; u++) { nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc); }
                 ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xE9); ByteBuf_u8(b, 1);
-                int64_t bn = x64_jnz_rel32(b); nc_patch_jump(nc, bn, top);
+                int64_t b8 = x64_jnz_rel32(b); nc_patch_jump(nc, b8, top8); nc_patch_jump(nc, sk8, b->len);
+                x64_cmp_r_imm32(b, 2, 0); int64_t skt = x64_jz_rel32(b);
+                int64_t top1 = b->len;
+                nc->pos = q; while (nc->pos < cur) nat_emit_fast_assign(nc);
+                ByteBuf_u8(b, 0x48); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xEA); ByteBuf_u8(b, 1);
+                int64_t bt = x64_jnz_rel32(b); nc_patch_jump(nc, bt, top1); nc_patch_jump(nc, skt, b->len);
                 if (b_const) x64_mov_r_imm64(b, 2, lim_c); else { nc_emit_load_loc(nc, 2, bv); if (is_le) x64_add_r_imm32(b, 2, 1); }
                 nc_emit_store_loc(nc, iv, 2); nc_patch_jump(nc, sk, b->len);
             }
@@ -1009,7 +1038,7 @@ fn nc_parse_stmt(nc: NatComp*) {
     }
     if (nc_eat(nc,"return")) {
         if (!nc_is(nc,";")&&!nc_is(nc,"\x7d")) { NatVal v=nc_parse_expr(nc); nc_emit_materialize(nc,v,0); }
-        nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc);
+        if (nc->defer_cnt > 0) { if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); } }
         nc->ret_patches[nc->ret_cnt++]=nc->is_arm?nc->code.len:x64_jmp_rel32(&nc->code); if (nc->is_arm) a64_b(&nc->code,0); nc_eat(nc,";"); return;
     }
     if (nc_eat(nc,"if")) {
@@ -1128,7 +1157,7 @@ fn nc_emit_fn_prologue(nc: NatComp*, param_cnt: int64_t) {
     }
 }
 fn nc_emit_fn_epilogue(nc: NatComp*) {
-    nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); nc->defer_cnt=0;
+    if (nc->defer_cnt > 0) { if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); } } nc->defer_cnt=0;
     int64_t ep=nc->code.len; for (int64_t i=0;i<nc->ret_cnt;i++) nc_patch_jump(nc,nc->ret_patches[i],ep); nc->ret_cnt=0;
     if (nc->is_arm) { for(int64_t k=0;k<7;k++) a64_ldr(&nc->code,19+k,31,16+k*8); a64_ldr(&nc->code,29,31,0); a64_ldr(&nc->code,30,31,8); a64_add_imm(&nc->code,31,31,512); a64_ret(&nc->code); }
     else { x64_add_r_imm32(&nc->code,4,512); x64_pop(&nc->code,13); x64_pop(&nc->code,3); x64_pop(&nc->code,5); x64_ret(&nc->code); }
@@ -1254,21 +1283,31 @@ fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bo
     struct timespec _sp_t0; clock_gettime(CLOCK_MONOTONIC, &_sp_t0);
     nc->cnt=nat_tokenize(src,nc->toks); nc->is_arm=is_arm; nc->is_win64=is_win64;
 
+    bool need_arena64 = (strstr(src, "arena_alloc") != 0);
     if (is_arm) {
-        a64_add_imm(&nc->code,26,31,0); a64_movz(&nc->code,0,0,0); a64_movz(&nc->code,1,0x100,1); a64_movz(&nc->code,2,3,0);
-        a64_movz(&nc->code,3,0x22,0); a64_movn(&nc->code,4,0,0); a64_movz(&nc->code,5,0,0); a64_movz(&nc->code,8,222,0); a64_svc0(&nc->code);
-        a64_mov_rr(&nc->code,27,0); a64_movz(&nc->code,1,0x100,1); a64_add_rrr(&nc->code,28,0,1);
+        a64_add_imm(&nc->code,26,31,0);
+        if (need_arena64) {
+            a64_movz(&nc->code,0,0,0); a64_movz(&nc->code,1,0x100,1); a64_movz(&nc->code,2,3,0);
+            a64_movz(&nc->code,3,0x22,0); a64_movn(&nc->code,4,0,0); a64_movz(&nc->code,5,0,0); a64_movz(&nc->code,8,222,0); a64_svc0(&nc->code);
+            a64_mov_rr(&nc->code,27,0); a64_movz(&nc->code,1,0x100,1); a64_add_rrr(&nc->code,28,0,1);
+        }
         nc->call_patch_off[0]=nc->code.len; strcpy(nc->call_target_fn[0],"main"); nc->call_cnt=1; a64_bl(&nc->code,0); a64_movz(&nc->code,8,93,0); a64_svc0(&nc->code);
     } else if (is_win64) {
-        x64_sub_r_imm32(&nc->code,4,40); x64_xor_rr(&nc->code,1,1); x64_mov_r_imm32(&nc->code,2,0x1000000);
-        x64_mov_r_imm32(&nc->code,8,0x3000); x64_mov_r_imm32(&nc->code,9,4); nc_win_call(nc,3);
-        x64_mov_rr(&nc->code,14,0); x64_lea_disp32(&nc->code,15,0,0x1000000);
+        x64_sub_r_imm32(&nc->code,4,40);
+        if (need_arena64) {
+            x64_xor_rr(&nc->code,1,1); x64_mov_r_imm32(&nc->code,2,0x1000000);
+            x64_mov_r_imm32(&nc->code,8,0x3000); x64_mov_r_imm32(&nc->code,9,4); nc_win_call(nc,3);
+            x64_mov_rr(&nc->code,14,0); x64_lea_disp32(&nc->code,15,0,0x1000000);
+        }
         nc->call_patch_off[0]=x64_call_rel32(&nc->code); strcpy(nc->call_target_fn[0],"main"); nc->call_cnt=1;
         x64_mov_rr(&nc->code,1,0); nc_win_call(nc,0);
     } else {
-        x64_mov_rr(&nc->code,12,4); x64_mov_r_imm32(&nc->code,0,9); x64_xor_rr(&nc->code,7,7); x64_mov_r_imm32(&nc->code,6,0x1000000);
-        x64_mov_r_imm32(&nc->code,2,3); x64_mov_r_imm32(&nc->code,10,0x22); x64_mov_r_imm64(&nc->code,8,-1); x64_xor_rr(&nc->code,9,9); x64_syscall(&nc->code);
-        x64_mov_rr(&nc->code,14,0); x64_lea_disp32(&nc->code,15,0,0x1000000);
+        x64_mov_rr(&nc->code,12,4);
+        if (need_arena64) {
+            x64_mov_r_imm32(&nc->code,0,9); x64_xor_rr(&nc->code,7,7); x64_mov_r_imm32(&nc->code,6,0x1000000);
+            x64_mov_r_imm32(&nc->code,2,3); x64_mov_r_imm32(&nc->code,10,0x22); x64_mov_r_imm64(&nc->code,8,-1); x64_xor_rr(&nc->code,9,9); x64_syscall(&nc->code);
+            x64_mov_rr(&nc->code,14,0); x64_lea_disp32(&nc->code,15,0,0x1000000);
+        }
         nc->call_patch_off[0]=x64_call_rel32(&nc->code); strcpy(nc->call_target_fn[0],"main"); nc->call_cnt=1;
         x64_mov_rr(&nc->code,7,0); x64_mov_r_imm32(&nc->code,0,60); x64_syscall(&nc->code);
     }

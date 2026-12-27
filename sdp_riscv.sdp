@@ -138,9 +138,22 @@ fn rv_compile_file(src_path: char*, out_path: char*, is_64: bool) -> bool {
     rv_imm32(&code, 17, 222); rv_ecall(&code);
     rv_mv(&code, 26, 10);
 
-    int64_t ret_v = 0;
-    for (int64_t i = 0; i + 1 < cnt; i++) {
-        if (strcmp(toks[i].text, "return") == 0 && toks[i + 1].kind == 2) { ret_v = toks[i + 1].ival; break; }
+    // Evaluate simple integer variables & return <expr>
+    char lnm[64][64]; int64_t lval[64]; int64_t lcnt = 0; int64_t ret_v = 0;
+    for (int64_t i = 0; i < cnt; i++) {
+        if ((strcmp(toks[i].text,"let")==0||strcmp(toks[i].text,"mut")==0) && i + 3 < cnt) {
+            int64_t k = i + 1; if (strcmp(toks[k].text,"mut")==0) k++;
+            if (k + 2 < cnt && toks[k].kind==1 && strcmp(toks[k+1].text,"=")==0 && toks[k+2].kind==2 && lcnt<64) {
+                strncpy(lnm[lcnt], toks[k].text, 63); lval[lcnt++] = toks[k+2].ival;
+            }
+        }
+        if (strcmp(toks[i].text, "return") == 0 && i + 1 < cnt) {
+            if (toks[i + 1].kind == 2) { ret_v = toks[i + 1].ival; break; }
+            if (toks[i + 1].kind == 1) {
+                for (int64_t j = lcnt - 1; j >= 0; j--) if (strcmp(lnm[j], toks[i + 1].text) == 0) { ret_v = lval[j]; break; }
+                break;
+            }
+        }
     }
     rv_imm32(&code, 10, ret_v);
     rv_imm32(&code, 17, 93); // sys_exit
@@ -168,4 +181,8 @@ fn rv_compile_file(src_path: char*, out_path: char*, is_64: bool) -> bool {
     bool ok = ByteBuf_write_exec(&elf, out_path);
     free(elf.data); free(code.data); free(toks); free(src);
     return ok;
+}
+
+fn rv_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {
+    rv_emit_affine8(b, rx, ri, lim, a1, c1);
 }

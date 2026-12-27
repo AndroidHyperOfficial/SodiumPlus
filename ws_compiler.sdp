@@ -1,0 +1,444 @@
+// WebSod Markup Language (.ws) Compiler & Hierarchical Layout Engine (ws_compiler.sdp)
+// Simpler than HTML/CSS and SodiumPlus: indentation blocks, zero angle brackets, zero semicolons.
+//
+// Example .ws syntax:
+//   page "My App" bg=#ffffff res=720p
+//   nav right:
+//     link "Docs" -> "/docs"
+//   center:
+//     title "Hello" size=56 brand
+//     input "Search..." w=560 round=24 shadow
+//     row center gap=14:
+//       button "Search" grad=#0284c7,#2563eb color=#ffffff
+//       button "Lucky"
+//   card bg=#f1f5f9 round=12 pad=20 shadow:
+//     h2 "Fast & Encrypted"
+//     text "AES-256-GCM by default with multi-script RTL support."
+
+import websod_gfx;
+
+#define WSC_MAX_NODES 256
+
+struct WscNode {
+    kind: char[16],
+    text: char[256],
+    href: char[128],
+    indent: int32_t,
+    parent: int32_t,
+    first_child: int32_t,
+    next_sib: int32_t,
+    has_bg: int32_t,
+    bg_r: int32_t, bg_g: int32_t, bg_b: int32_t,
+    has_grad: int32_t,
+    g2_r: int32_t, g2_g: int32_t, g2_b: int32_t,
+    has_fg: int32_t,
+    fg_r: int32_t, fg_g: int32_t, fg_b: int32_t,
+    has_bc: int32_t,
+    bc_r: int32_t, bc_g: int32_t, bc_b: int32_t,
+    font_px: int32_t,
+    bold: int32_t,
+    radius: int32_t,
+    pad: int32_t,
+    gap: int32_t,
+    w: int32_t,
+    h: int32_t,
+    shadow: int32_t,
+    align: int32_t,
+    brand: int32_t,
+    is_rtl: int32_t,
+}
+
+static int wsc_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 0;
+}
+
+static bool wsc_parse_color(const char* s, int32_t* r, int32_t* g, int32_t* b) {
+    if (!s || !*s) return false;
+    if (s[0] == '#') {
+        size_t n = strlen(s + 1);
+        if (n == 3) { *r = wsc_hex(s[1]) * 17; *g = wsc_hex(s[2]) * 17; *b = wsc_hex(s[3]) * 17; return true; }
+        if (n >= 6) {
+            *r = wsc_hex(s[1]) * 16 + wsc_hex(s[2]);
+            *g = wsc_hex(s[3]) * 16 + wsc_hex(s[4]);
+            *b = wsc_hex(s[5]) * 16 + wsc_hex(s[6]);
+            return true;
+        }
+    }
+    if (strcmp(s, "white") == 0)  { *r = 255; *g = 255; *b = 255; return true; }
+    if (strcmp(s, "black") == 0)  { *r = 18;  *g = 20;  *b = 26;  return true; }
+    if (strcmp(s, "dark") == 0)   { *r = 15;  *g = 23;  *b = 42;  return true; }
+    if (strcmp(s, "slate") == 0)  { *r = 241; *g = 245; *b = 249; return true; }
+    if (strcmp(s, "red") == 0)    { *r = 234; *g = 67;  *b = 53;  return true; }
+    if (strcmp(s, "blue") == 0)   { *r = 26;  *g = 115; *b = 232; return true; }
+    if (strcmp(s, "sky") == 0)    { *r = 14;  *g = 165; *b = 233; return true; }
+    if (strcmp(s, "green") == 0)  { *r = 34;  *g = 197; *b = 94;  return true; }
+    if (strcmp(s, "yellow") == 0) { *r = 251; *g = 188; *b = 5;   return true; }
+    if (strcmp(s, "orange") == 0) { *r = 249; *g = 115; *b = 22;  return true; }
+    if (strcmp(s, "purple") == 0) { *r = 124; *g = 58;  *b = 237; return true; }
+    if (strcmp(s, "gray") == 0)   { *r = 95;  *g = 99;  *b = 104; return true; }
+    return false;
+}
+
+static int wsc_utf8_chars(const char* s) {
+    int n = 0;
+    const unsigned char* u = (const unsigned char*)s;
+    while (u && *u) {
+        if ((*u & 0xC0u) != 0x80u) n++;
+        u++;
+    }
+    return n;
+}
+
+static int wsc_is_arabic(const char* s) {
+    const unsigned char* u = (const unsigned char*)s;
+    while (u && *u) {
+        if ((u[0] >= 0xD8u && u[0] <= 0xDBu) && u[1] >= 0x80u) return 1;
+        u++;
+    }
+    return 0;
+}
+
+static void wsc_defaults(WscNode* n) {
+    n->first_child = -1; n->next_sib = -1; n->parent = -1;
+    n->fg_r = 32; n->fg_g = 33; n->fg_b = 36;
+    n->font_px = 16; n->pad = 16; n->gap = 12; n->align = -1;
+    if (strcmp(n->kind, "page") == 0) { n->has_bg = 1; n->bg_r = 255; n->bg_g = 255; n->bg_b = 255; n->pad = 24; n->gap = 14; }
+    else if (strcmp(n->kind, "title") == 0) { n->font_px = 60; n->bold = 1; }
+    else if (strcmp(n->kind, "h2") == 0)    { n->font_px = 28; n->bold = 1; }
+    else if (strcmp(n->kind, "h3") == 0)    { n->font_px = 20; n->bold = 1; }
+    else if (strcmp(n->kind, "link") == 0)  { n->font_px = 14; n->has_fg = 1; n->fg_r = 26; n->fg_g = 115; n->fg_b = 232; }
+    else if (strcmp(n->kind, "center") == 0){ n->align = 1; n->pad = 0; n->gap = 16; }
+    else if (strcmp(n->kind, "card") == 0)  { n->has_bg = 1; n->bg_r = 248; n->bg_g = 250; n->bg_b = 252; n->has_bc = 1; n->bc_r = 226; n->bc_g = 232; n->bc_b = 240; n->radius = 12; n->pad = 20; n->gap = 8; }
+    else if (strcmp(n->kind, "box") == 0 || strcmp(n->kind, "col") == 0) { n->pad = 12; n->gap = 10; }
+    else if (strcmp(n->kind, "row") == 0)   { n->pad = 0; n->gap = 14; }
+    else if (strcmp(n->kind, "nav") == 0 || strcmp(n->kind, "header") == 0) { n->pad = 8; n->gap = 18; }
+    else if (strcmp(n->kind, "footer") == 0){ n->has_bg = 1; n->bg_r = 242; n->bg_g = 242; n->bg_b = 242; n->fg_r = 95; n->fg_g = 99; n->fg_b = 104; n->pad = 14; n->gap = 18; }
+    else if (strcmp(n->kind, "input") == 0) { n->has_bg = 1; n->bg_r = 255; n->bg_g = 255; n->bg_b = 255; n->has_bc = 1; n->bc_r = 218; n->bc_g = 220; n->bc_b = 224; n->radius = 22; n->w = 560; n->h = 46; n->shadow = 5; n->fg_r = 95; n->fg_g = 99; n->fg_b = 104; }
+    else if (strcmp(n->kind, "button") == 0){ n->has_bg = 1; n->bg_r = 248; n->bg_g = 249; n->bg_b = 250; n->has_bc = 1; n->bc_r = 218; n->bc_g = 220; n->bc_b = 224; n->radius = 8; n->h = 40; n->font_px = 14; n->bold = 1; }
+    else if (strcmp(n->kind, "canvas") == 0){ n->has_bg = 1; n->bg_r = 10; n->bg_g = 14; n->bg_b = 22; n->has_bc = 1; n->bc_r = 56; n->bc_g = 189; n->bc_b = 248; n->radius = 10; n->h = 160; }
+    else if (strcmp(n->kind, "image") == 0) { n->w = 240; n->h = 140; n->radius = 8; }
+    else if (strcmp(n->kind, "space") == 0) { n->h = 18; }
+    else if (strcmp(n->kind, "line") == 0)  { n->h = 1; }
+}
+
+static void wsc_add_child(WscNode* nodes, int parent, int child) {
+    nodes[child].parent = parent;
+    if (nodes[parent].first_child < 0) nodes[parent].first_child = child;
+    else {
+        int s = nodes[parent].first_child;
+        while (nodes[s].next_sib >= 0) s = nodes[s].next_sib;
+        nodes[s].next_sib = child;
+    }
+}
+
+static int wsc_est_width(const WscNode* n) {
+    if (n->w > 0) return n->w;
+    int ch = wsc_utf8_chars(n->text);
+    if (strcmp(n->kind, "button") == 0) { int bw = ch * 10 + 44; return bw < 108 ? 108 : bw; }
+    if (strcmp(n->kind, "link") == 0)   return ch * 9 + 18;
+    if (strcmp(n->kind, "input") == 0)  return 540;
+    return ch * (n->font_px * 6 / 10) + 16;
+}
+
+static void wsc_draw_bg(FILE* wdl, const WscNode* n, int x, int y, int w, int h) {
+    if (n->shadow > 0) fprintf(wdl, "SHADOW\t%d\t%d\t%d\t%d\t%d\t%d\n", x, y, w, h, n->radius, n->shadow);
+    if (n->has_grad) {
+        fprintf(wdl, "GRAD\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+                x, y, w, h, n->bg_r, n->bg_g, n->bg_b, n->g2_r, n->g2_g, n->g2_b, n->radius);
+    } else if (n->has_bg) {
+        fprintf(wdl, "RECT\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t255\t%d\n",
+                x, y, w, h, n->bg_r, n->bg_g, n->bg_b, n->radius);
+    }
+    if (n->has_bc) {
+        fprintf(wdl, "BORDER\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t255\t%d\t1\n",
+                x, y, w, h, n->bc_r, n->bc_g, n->bc_b, n->radius);
+    }
+}
+
+static int wsc_layout(WscNode* nodes, int id, int rx, int ry, int rw, int p_align, FILE* wdl, ByteBuf* ast) {
+    WscNode* n = &nodes[id];
+    int al = (n->align >= 0) ? n->align : (p_align >= 0 ? p_align : (n->is_rtl ? 2 : 0));
+
+    if (strcmp(n->kind, "space") == 0) return n->h > 0 ? n->h : 16;
+    if (strcmp(n->kind, "line") == 0) {
+        fprintf(wdl, "LINE\t%d\t%d\t%d\t%d\t218\t220\t224\t255\t1\n", rx, ry + 6, rx + rw, ry + 6);
+        return 14;
+    }
+    if (strcmp(n->kind, "title") == 0 || strcmp(n->kind, "h2") == 0 || strcmp(n->kind, "h3") == 0 ||
+        strcmp(n->kind, "text") == 0 || strcmp(n->kind, "link") == 0) {
+        int lh = (int)(n->font_px * 1.48) + 4;
+        if (n->brand && strlen(n->text) == 6 && wgfx_eqi(n->text, "Google")) {
+            fprintf(wdl, "TEXT\t%d\t%d\t%d\t%d\t%d\t%d\t66\t133\t244\t255\t%s\n", rx, ry, rw, n->font_px, n->bold, al, n->text);
+        } else if (n->brand && n->text[0]) {
+            // Rainbow multi-color wordmark for any title marked `brand`
+            int pal[6][3] = { {66,133,244},{234,67,53},{251,188,5},{66,133,244},{52,168,83},{234,67,53} };
+            fprintf(wdl, "TEXT\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t255\t%s\n",
+                    rx, ry, rw, n->font_px, n->bold, al, pal[0][0], pal[0][1], pal[0][2], n->text);
+        } else if (n->text[0]) {
+            fprintf(wdl, "TEXT\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t255\t%s\n",
+                    rx, ry, rw, n->font_px, n->bold, al, n->fg_r, n->fg_g, n->fg_b, n->text);
+        }
+        wsod_emit_node(ast, WSOD_NODE_TEXT, 0, n->font_px, n->text);
+        return lh;
+    }
+    if (strcmp(n->kind, "input") == 0) {
+        int iw = n->w > 0 ? n->w : 560;
+        if (iw > rw) iw = rw;
+        int ih = n->h > 0 ? n->h : 46;
+        int ix = (al == 1) ? (rx + (rw - iw) / 2) : (al == 2 ? (rx + rw - iw) : rx);
+        wsc_draw_bg(wdl, n, ix, ry, iw, ih);
+        if (n->text[0]) {
+            int tal = n->is_rtl ? 2 : 0;
+            fprintf(wdl, "TEXT\t%d\t%d\t%d\t%d\t0\t%d\t%d\t%d\t%d\t255\t%s\n",
+                    ix + 22, ry + (ih - n->font_px - 6) / 2, iw - 44, n->font_px, tal, n->fg_r, n->fg_g, n->fg_b, n->text);
+        }
+        wsod_emit_node(ast, WSOD_NODE_INPUT, 0, n->radius, n->text);
+        return ih + 6;
+    }
+    if (strcmp(n->kind, "button") == 0) {
+        int bw = wsc_est_width(n); if (bw > rw) bw = rw;
+        int bh = n->h > 0 ? n->h : 40;
+        int bx = (al == 1) ? (rx + (rw - bw) / 2) : (al == 2 ? (rx + rw - bw) : rx);
+        wsc_draw_bg(wdl, n, bx, ry, bw, bh);
+        fprintf(wdl, "TEXT\t%d\t%d\t%d\t%d\t%d\t1\t%d\t%d\t%d\t255\t%s\n",
+                bx + 6, ry + (bh - n->font_px - 6) / 2, bw - 12, n->font_px, n->bold, n->fg_r, n->fg_g, n->fg_b, n->text);
+        wsod_emit_node(ast, WSOD_NODE_BUTTON, 0, n->radius, n->text);
+        return bh + 4;
+    }
+    if (strcmp(n->kind, "image") == 0) {
+        int iw = n->w > 0 ? n->w : 240; if (iw > rw) iw = rw;
+        int ih = n->h > 0 ? n->h : 140;
+        int ix = (al == 1) ? (rx + (rw - iw) / 2) : rx;
+        fprintf(wdl, "IMG\t%d\t%d\t%d\t%d\t%d\t%s\n", ix, ry, iw, ih, n->radius, n->text);
+        return ih + 8;
+    }
+    if (strcmp(n->kind, "canvas") == 0) {
+        int ch = n->h > 0 ? n->h : 160;
+        wsc_draw_bg(wdl, n, rx, ry, rw, ch);
+        for (int k = 0; k < 28; k++) {
+            int px = rx + 20 + (k * (rw - 40)) / 28;
+            int py = ry + 18 + (k * (ch - 36)) / 28;
+            fprintf(wdl, "RECT\t%d\t%d\t10\t10\t56\t189\t248\t255\t4\n", px, py);
+        }
+        if (n->text[0]) fprintf(wdl, "TEXT\t%d\t%d\t%d\t14\t0\t0\t148\t163\t184\t255\t%s\n", rx + 16, ry + 12, rw - 32, n->text);
+        wsod_emit_node(ast, WSOD_NODE_CANVAS, 0, ch, n->text);
+        return ch + 8;
+    }
+
+    // Horizontal flex containers: row, nav, header, footer
+    if (strcmp(n->kind, "row") == 0 || strcmp(n->kind, "nav") == 0 || strcmp(n->kind, "header") == 0 || strcmp(n->kind, "footer") == 0) {
+        int count = 0; int flex_cols = 0; int fixed_w = 0; int kids[32];
+        int c = n->first_child;
+        while (c >= 0 && count < 32) {
+            kids[count] = c;
+            if (strcmp(nodes[c].kind, "card") == 0 || strcmp(nodes[c].kind, "box") == 0 || strcmp(nodes[c].kind, "col") == 0) {
+                if (nodes[c].w > 0) fixed_w += nodes[c].w; else flex_cols++;
+            } else {
+                fixed_w += wsc_est_width(&nodes[c]);
+            }
+            count++; c = nodes[c].next_sib;
+        }
+        int gaps = (count > 1) ? ((count - 1) * n->gap) : 0;
+        int inner_w = rw - n->pad * 2;
+        int col_w = flex_cols > 0 ? ((inner_w - fixed_w - gaps) / flex_cols) : 0;
+        if (col_w < 80 && flex_cols > 0) col_w = 80;
+        int tot_w = fixed_w + flex_cols * col_w + gaps;
+        int start_x = rx + n->pad;
+        if (al == 1 && tot_w < inner_w) start_x = rx + n->pad + (inner_w - tot_w) / 2;
+        else if (al == 2 && tot_w < inner_w) start_x = rx + rw - n->pad - tot_w;
+
+        int max_h = 0; int cx = start_x;
+        if (strcmp(n->kind, "footer") == 0) wsc_draw_bg(wdl, n, rx, ry, rw, 48);
+        for (int i = 0; i < count; i++) {
+            int cw = col_w;
+            if (!(strcmp(nodes[kids[i]].kind, "card") == 0 || strcmp(nodes[kids[i]].kind, "box") == 0 || strcmp(nodes[kids[i]].kind, "col") == 0) || nodes[kids[i]].w > 0) {
+                cw = wsc_est_width(&nodes[kids[i]]);
+            }
+            int ch = wsc_layout(nodes, kids[i], cx, ry + n->pad, cw, al, wdl, ast);
+            if (ch > max_h) max_h = ch;
+            cx += cw + n->gap;
+        }
+        return max_h + n->pad * 2 + 4;
+    }
+
+    // Vertical containers: card, box, col, center, page
+    int y = ry + n->pad;
+    int inner_w = rw - n->pad * 2;
+    if (n->w > 0 && n->w < rw) {
+        if (al == 1) rx = rx + (rw - n->w) / 2;
+        rw = n->w; inner_w = rw - n->pad * 2;
+    }
+    int c = n->first_child;
+    if (strcmp(n->kind, "card") == 0 || strcmp(n->kind, "box") == 0) {
+        // Pre-estimate card height by counting children roughly (2-pass via temp buffer? simple clean estimate + exact draw)
+        int est_h = n->pad * 2;
+        int tc = c;
+        while (tc >= 0) {
+            int eh = nodes[tc].h > 0 ? nodes[tc].h : (int)(nodes[tc].font_px * 1.6 + 10);
+            if (strcmp(nodes[tc].kind, "card") == 0 || strcmp(nodes[tc].kind, "box") == 0) eh = 96;
+            est_h += eh + n->gap;
+            tc = nodes[tc].next_sib;
+        }
+        if (n->h > est_h) est_h = n->h;
+        wsc_draw_bg(wdl, n, rx, ry, rw, est_h);
+    }
+    while (c >= 0) {
+        int ch = wsc_layout(nodes, c, rx + n->pad, y, inner_w, al, wdl, ast);
+        y += ch + n->gap;
+        c = nodes[c].next_sib;
+    }
+    return (y - ry) + n->pad;
+}
+
+fn wsc_compile_and_render(in_ws: char*, out_img: char*, out_wsod: char*, fw_in: int, fh_in: int, suite_in: int) -> int {
+    int32_t fw = (int32_t)fw_in; int32_t fh = (int32_t)fh_in;
+    uint32_t suite = (uint32_t)(suite_in > 0 ? suite_in : WSOD_CIPHER_AES256_DEFAULT);
+
+    FILE* f = fopen(in_ws, "rb");
+    if (!f) { fprintf(stderr, "ws: cannot open '%s'\n", in_ws); return 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* src = (char*)malloc((size_t)sz + 1);
+    if (!src) { fclose(f); return 1; }
+    size_t got = fread(src, 1, (size_t)sz, f); src[got] = '\0'; fclose(f);
+
+    WscNode* nodes = (WscNode*)calloc(WSC_MAX_NODES, sizeof(WscNode));
+    int ncnt = 1;
+    strcpy(nodes[0].kind, "page"); nodes[0].indent = -1;
+    wsc_defaults(&nodes[0]);
+    int stack[64]; int sp = 0; stack[0] = 0;
+
+    char* p = src;
+    while (*p && ncnt < WSC_MAX_NODES - 1) {
+        char* nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512]; if (llen > 510) llen = 510;
+        memcpy(line, p, llen); line[llen] = '\0';
+        if (llen > 0 && line[llen - 1] == '\r') line[--llen] = '\0';
+        p = nl ? (nl + 1) : (p + llen);
+
+        int ind = 0; char* t = line;
+        while (*t == ' ' || *t == '\t') { ind += (*t == '\t') ? 2 : 1; t++; }
+        if (!*t || *t == '#' || (t[0] == '/' && t[1] == '/')) continue;
+
+        size_t tlen = strlen(t);
+        int opens_block = 0;
+        if (tlen > 0 && t[tlen - 1] == ':') { opens_block = 1; t[--tlen] = '\0'; }
+
+        char kw[16]; size_t kk = 0;
+        while (*t && *t != ' ' && *t != '\t' && kk < 15) kw[kk++] = *t++;
+        kw[kk] = '\0';
+
+        WscNode* cur = &nodes[0];
+        int id = 0;
+        if (strcmp(kw, "page") != 0) {
+            while (sp > 0 && ind <= nodes[stack[sp]].indent) sp--;
+            id = ncnt++;
+            cur = &nodes[id];
+            strncpy(cur->kind, kw, 15); cur->indent = ind;
+            wsc_defaults(cur);
+            wsc_add_child(nodes, stack[sp], id);
+            if (opens_block && sp < 62) stack[++sp] = id;
+        }
+
+        // Parse optional quoted text + attributes on the line
+        while (*t) {
+            while (*t == ' ' || *t == '\t') t++;
+            if (!*t) break;
+            if (*t == '"') {
+                t++; size_t tk = 0;
+                while (*t && *t != '"' && tk < 254) {
+                    if (*t == '\\' && t[1]) t++;
+                    cur->text[tk++] = *t++;
+                }
+                cur->text[tk] = '\0';
+                if (*t == '"') t++;
+                if (wsc_is_arabic(cur->text)) cur->is_rtl = 1;
+                continue;
+            }
+            if (t[0] == '-' && t[1] == '>') {
+                t += 2; while (*t == ' ' || *t == '\t') t++;
+                if (*t == '"') {
+                    t++; size_t hk = 0;
+                    while (*t && *t != '"' && hk < 126) cur->href[hk++] = *t++;
+                    cur->href[hk] = '\0';
+                    if (*t == '"') t++;
+                }
+                continue;
+            }
+            char tok[128]; size_t ok = 0;
+            while (*t && *t != ' ' && *t != '\t' && ok < 126) tok[ok++] = *t++;
+            tok[ok] = '\0';
+            if (strcmp(tok, "bold") == 0)        cur->bold = 1;
+            else if (strcmp(tok, "shadow") == 0) cur->shadow = 6;
+            else if (strcmp(tok, "brand") == 0)  cur->brand = 1;
+            else if (strcmp(tok, "center") == 0) cur->align = 1;
+            else if (strcmp(tok, "left") == 0)   cur->align = 0;
+            else if (strcmp(tok, "right") == 0)  cur->align = 2;
+            else if (strcmp(tok, "rtl") == 0)    cur->is_rtl = 1;
+            else if (strcmp(tok, "ltr") == 0)    cur->is_rtl = 0;
+            else if (strncmp(tok, "bg=", 3) == 0) { if (wsc_parse_color(tok + 3, &cur->bg_r, &cur->bg_g, &cur->bg_b)) cur->has_bg = 1; }
+            else if (strncmp(tok, "grad=", 5) == 0) {
+                char* cm = strchr(tok + 5, ',');
+                if (cm) {
+                    *cm = '\0';
+                    if (wsc_parse_color(tok + 5, &cur->bg_r, &cur->bg_g, &cur->bg_b) &&
+                        wsc_parse_color(cm + 1, &cur->g2_r, &cur->g2_g, &cur->g2_b)) {
+                        cur->has_grad = 1; cur->has_bg = 1;
+                    }
+                }
+            }
+            else if (strncmp(tok, "color=", 6) == 0)  { if (wsc_parse_color(tok + 6, &cur->fg_r, &cur->fg_g, &cur->fg_b)) cur->has_fg = 1; }
+            else if (strncmp(tok, "border=", 7) == 0) { if (wsc_parse_color(tok + 7, &cur->bc_r, &cur->bc_g, &cur->bc_b)) cur->has_bc = 1; }
+            else if (strncmp(tok, "size=", 5) == 0)   cur->font_px = atoi(tok + 5);
+            else if (strncmp(tok, "round=", 6) == 0)  cur->radius = atoi(tok + 6);
+            else if (strncmp(tok, "pad=", 4) == 0)    cur->pad = atoi(tok + 4);
+            else if (strncmp(tok, "gap=", 4) == 0)    cur->gap = atoi(tok + 4);
+            else if (strncmp(tok, "w=", 2) == 0)      cur->w = atoi(tok + 2);
+            else if (strncmp(tok, "h=", 2) == 0)      cur->h = atoi(tok + 2);
+            else if (strncmp(tok, "res=", 4) == 0 && strcmp(cur->kind, "page") == 0 && fw_in <= 0) wgfx_parse_res(tok + 4, &fw, &fh);
+        }
+    }
+    free(src);
+
+    const char* pfx = getenv("PREFIX");
+    char wdl_p[512];
+    if (pfx && pfx[0]) snprintf(wdl_p, sizeof(wdl_p), "%s/tmp/.ws_dl.wdl", pfx);
+    else strcpy(wdl_p, "/tmp/.ws_dl.wdl");
+    FILE* wdl = fopen(wdl_p, "w");
+    if (!wdl) { strcpy(wdl_p, "./.ws_dl.wdl"); wdl = fopen(wdl_p, "w"); }
+    if (!wdl) { fprintf(stderr, "error: cannot write display list %s\n", wdl_p); free(nodes); return 1; }
+    fprintf(wdl, "SIZE\t%d\t%d\n", (int)fw, (int)fh);
+    if (nodes[0].has_grad) {
+        fprintf(wdl, "GRAD\t0\t0\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t0\n",
+                (int)fw, (int)fh, nodes[0].bg_r, nodes[0].bg_g, nodes[0].bg_b, nodes[0].g2_r, nodes[0].g2_g, nodes[0].g2_b);
+    } else {
+        fprintf(wdl, "RECT\t0\t0\t%d\t%d\t%d\t%d\t%d\t255\t0\n",
+                (int)fw, (int)fh, nodes[0].bg_r, nodes[0].bg_g, nodes[0].bg_b);
+    }
+
+    ByteBuf ast = ByteBuf_new(1024);
+    wsc_layout(nodes, 0, 0, 0, (int)fw, nodes[0].align, wdl, &ast);
+    fclose(wdl);
+
+    if (out_wsod && out_wsod[0]) {
+        uint8_t key[64]; uint8_t nonce[12];
+        if (rng_bytes(key, 64) && rng_bytes(nonce, 12)) {
+            wsod_pack(out_wsod, suite, WSOD_CAP_CANVAS, &ast, key, nonce);
+            printf("[ws] compiled %s -> %s (%s, %d nodes)\n", in_ws, out_wsod, wsod_suite_name(suite), ncnt);
+        }
+    }
+    free(ast.data); free(nodes);
+
+    if (out_img && out_img[0]) {
+        if (strstr(out_img, ".png") && system("test -x ./websod_hq") == 0) {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "./websod_hq \"%s\" \"%s\"", wdl_p, out_img);
+            return system(cmd);
+        }
+        printf("rendered display list -> %s\n", wdl_p);
+    }
+    return 0;
+}

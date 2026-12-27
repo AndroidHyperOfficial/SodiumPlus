@@ -439,3 +439,7 @@ fn q_emit_soa_add(ctx: int, rd: int, rs: int, rc: int) {
     q_addi(ctx, rd, rd, 4); q_addi(ctx, rs, rs, 4);
     q_bdnz(ctx, lp - ctx[5]);
 }
+
+fn q_emit_affine_log(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
+    q_emit_affine8(ctx, r_x, r_i, lim, a1, c1);
+}

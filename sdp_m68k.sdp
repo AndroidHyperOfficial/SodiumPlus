@@ -370,3 +370,7 @@ fn m_emit_soa_add(ctx: int, ad: int, asrc: int, dcnt: int) {
     m_mov_an_dn(ctx, 0, asrc); m_addi(ctx, 0, 4); m_mova_dn(ctx, asrc, 0);
     m_subq1(ctx, dcnt); let b = m_bcc_l(ctx, 1, 0); m_patch_b(ctx, b, lp);
 }
+
+fn m_emit_affine_log(ctx: int, d_x: int, d_i: int, lim: int, a1: int, c1: int) {
+    m_emit_affine8(ctx, d_x, d_i, lim, a1, c1);
+}

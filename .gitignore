@@ -27,3 +27,8 @@ build_apk/
 upgrade_v3.sh
 finish_v3_and_ndk.sh
 add_ide_wsod2sdp_and_fix.sh
+setup_websod_lang.sh
+websod_hq
+*.png
+*.wdl
+.google_raw.html

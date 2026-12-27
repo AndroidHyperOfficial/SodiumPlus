@@ -15,6 +15,7 @@ import websod_gfx;
 import spm;
 import sdp_ndk;
 import wsod2sdp;
+import ws_compiler;
 import sdp_ide;
 #include <termios.h>
 
@@ -1121,6 +1122,7 @@ fn sdp_print_help(void) {
     printf("  sodiumplus spm <cmd>                    init | add | install | remove | list | update | search\n");
     printf("  sodiumplus ndk <cmd>                    selftest | info | new-app <name> | build-so <c> <so>\n");
     printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
+    printf("  sodiumplus browse <url|ws|wsod> [key]   Live interactive WebSod browser\n");
     printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
     printf("  sodiumplus tutorial                     Show SodiumPlus tutorial location\n");
     printf("  sodiumplus edit <file.sdp>              Open terminal editor\n");
@@ -1253,7 +1255,18 @@ fn main(argc: int, argv: char**) -> int {
         return 1;
     }
 
-    if (strcmp(argv[1], "websod") == 0) { if (argc >= 3 && strcmp(argv[2], "wsod2sdp") == 0 && argc >= 5) {
+    if (strcmp(argv[1], "websod") == 0) { if (argc >= 3 && (strcmp(argv[2], "ws-render") == 0 || strcmp(argv[2], "ws2wsod") == 0) && argc >= 5) {
+            int32_t rw = 1280; int32_t rh = 720; int32_t suite = 2; char* ws_out = "";
+            char* img_out = argv[4];
+            if (strcmp(argv[2], "ws2wsod") == 0) { ws_out = argv[4]; img_out = ""; }
+            for (int ri = 5; ri < argc; ri++) {
+                if (strcmp(argv[ri], "--res") == 0 && ri + 1 < argc) wgfx_parse_res(argv[++ri], &rw, &rh);
+                else if (strcmp(argv[ri], "--wsod") == 0 && ri + 1 < argc) ws_out = argv[++ri];
+                else if (strcmp(argv[ri], "--suite") == 0 && ri + 1 < argc) suite = (int32_t)atoi(argv[++ri]);
+            }
+            return wsc_compile_and_render(argv[3], img_out, ws_out, (int)rw, (int)rh, (int)suite);
+        }
+        if (argc >= 3 && strcmp(argv[2], "wsod2sdp") == 0 && argc >= 5) {
             return wsod2sdp_convert(argv[3], argv[4], argc >= 6 ? argv[5] : "");
         }
         return websod_gfx_cli(argc - 1, argv + 1); }

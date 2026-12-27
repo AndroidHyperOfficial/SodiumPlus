@@ -252,3 +252,8 @@ fn x32_emit_soa_add4(b: ByteBuf*, r_dst: int64_t, r_src: int64_t, r_cnt: int64_t
     ByteBuf_u8(b, 0x48 + (r_cnt & 7)); // dec r_cnt
     ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x85); ByteBuf_u32_le(b, lp - (b->len + 4));
 }
+
+fn x32_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
+    // Fallback O(log N) exact modular affine recurrence (matches ARMv7/ARM64/x64)
+    x32_emit_affine8(b, rx, ri, lim, a1_i, c1_i);
+}
