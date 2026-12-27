@@ -39,4 +39,4 @@ mv -f sodiumplus_new sodiumplus
 
 ## License
 
-GPL-3.0
+**GPL-3.0 with Runtime Exception** (`LICENSE` + `LICENSE-EXCEPTION`): modifications to SodiumPlus itself stay GPL-3.0, while **any app, binary, APK, or `.wsod` package you build with SodiumPlus or WebSod can remain proprietary, closed-source, or under any license you choose.**
