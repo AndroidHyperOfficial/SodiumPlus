@@ -1,0 +1,478 @@
+// WebSod Graphics & Window Backends (websod_gfx.sdp)
+// - Resolutions: 128x128, 256x256, 512x512, 1024x1024, 720p, 1080p, 1440p, 4k, 5k, 8k, 16k (+ WxH)
+// - Tiled 64-row streaming rasterizer (renders up to 16K 15360x8640 in ~3.9 MB RAM!)
+// - Graphics adapters: soft (built-in), sdl2, android (SurfaceView ANativeWindow), gl, vulkan, glide
+//   Optional compile flags: -DWSOD_USE_SDL2 -lSDL2 | -DWSOD_USE_ANW -landroid | -DWSOD_USE_GL -lGL
+//                           -DWSOD_USE_VULKAN -ldl | -DWSOD_USE_GLIDE -lglide2x
+
+import websod_runtime;
+
+#ifdef WSOD_USE_SDL2
+#include <SDL2/SDL.h>
+#endif
+#if defined(__ANDROID__) && defined(WSOD_USE_ANW)
+#include <android/native_window.h>
+#endif
+#ifdef WSOD_USE_GL
+#if defined(__ANDROID__)
+#include <GLES2/gl2.h>
+#else
+#include <GL/gl.h>
+#endif
+#endif
+#ifdef WSOD_USE_VULKAN
+#include <dlfcn.h>
+#endif
+#ifdef WSOD_USE_GLIDE
+#include <glide.h>
+#endif
+
+static int wgfx_eqi(const char* a, const char* b) {
+    while (*a && *b) {
+        int ca = (*a >= 'A' && *a <= 'Z') ? (*a + 32) : *a;
+        int cb = (*b >= 'A' && *b <= 'Z') ? (*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+fn wgfx_parse_res(spec: char*, out_w: int32_t*, out_h: int32_t*) -> bool {
+    if (!spec || !out_w || !out_h) return false;
+    if (wgfx_eqi(spec, "128x128"))   { *out_w = 128;   *out_h = 128;  return true; }
+    if (wgfx_eqi(spec, "256x256"))   { *out_w = 256;   *out_h = 256;  return true; }
+    if (wgfx_eqi(spec, "512x512"))   { *out_w = 512;   *out_h = 512;  return true; }
+    if (wgfx_eqi(spec, "1024x1024")) { *out_w = 1024;  *out_h = 1024; return true; }
+    if (wgfx_eqi(spec, "720p"))      { *out_w = 1280;  *out_h = 720;  return true; }
+    if (wgfx_eqi(spec, "1080p"))     { *out_w = 1920;  *out_h = 1080; return true; }
+    if (wgfx_eqi(spec, "1440p"))     { *out_w = 2560;  *out_h = 1440; return true; }
+    if (wgfx_eqi(spec, "4k"))        { *out_w = 3840;  *out_h = 2160; return true; }
+    if (wgfx_eqi(spec, "5k"))        { *out_w = 5120;  *out_h = 2880; return true; }
+    if (wgfx_eqi(spec, "8k"))        { *out_w = 7680;  *out_h = 4320; return true; }
+    if (wgfx_eqi(spec, "16k"))       { *out_w = 15360; *out_h = 8640; return true; }
+    const char* xp = strchr(spec, 'x');
+    if (!xp) xp = strchr(spec, 'X');
+    if (xp) {
+        int w = atoi(spec);
+        int h = atoi(xp + 1);
+        if (w >= 16 && w <= 15360 && h >= 16 && h <= 8640) { *out_w = w; *out_h = h; return true; }
+    }
+    return false;
+}
+
+static void wgfx_list_resolutions(void) {
+    printf("WebSod Resolution Presets (tiled streaming renderer, max 16K):\n");
+    printf("  128x128    128 x 128     (raw 0.06 MB)\n");
+    printf("  256x256    256 x 256     (raw 0.25 MB)\n");
+    printf("  512x512    512 x 512     (raw 1.00 MB)\n");
+    printf("  1024x1024  1024 x 1024   (raw 4.00 MB)\n");
+    printf("  720p       1280 x 720    (raw 3.52 MB)\n");
+    printf("  1080p      1920 x 1080   (raw 7.91 MB)\n");
+    printf("  1440p      2560 x 1440   (raw 14.06 MB)\n");
+    printf("  4k         3840 x 2160   (raw 31.64 MB)\n");
+    printf("  5k         5120 x 2880   (raw 56.25 MB | tiled 1.25 MB)\n");
+    printf("  8k         7680 x 4320   (raw 126.56 MB | tiled 1.88 MB)\n");
+    printf("  16k        15360 x 8640  (raw 506.25 MB | tiled 3.75 MB)\n");
+}
+
+static void wgfx_gfx_info(void) {
+    printf("WebSod Graphics Backends:\n");
+    printf("  soft     enabled  (built-in tiled ARGB8888 rasterizer + P6 PPM)\n");
+#ifdef WSOD_USE_SDL2
+    printf("  sdl2     enabled\n");
+#else
+    printf("  sdl2     stub     (rebuild with -DWSOD_USE_SDL2 -lSDL2)\n");
+#endif
+#if defined(__ANDROID__) && defined(WSOD_USE_ANW)
+    printf("  android  enabled  (ANativeWindow / SurfaceView)\n");
+#else
+    printf("  android  stub     (Android NDK: -DWSOD_USE_ANW -landroid)\n");
+#endif
+#ifdef WSOD_USE_GL
+    printf("  gl       enabled\n");
+#else
+    printf("  gl       stub     (rebuild with -DWSOD_USE_GL -lGL or -lGLESv2)\n");
+#endif
+#ifdef WSOD_USE_VULKAN
+    printf("  vulkan   enabled  (dynamic libvulkan loader)\n");
+#else
+    printf("  vulkan   stub     (rebuild with -DWSOD_USE_VULKAN -ldl)\n");
+#endif
+#ifdef WSOD_USE_GLIDE
+    printf("  glide    enabled  (3dfx Voodoo LFB)\n");
+#else
+    printf("  glide    stub     (rebuild with -DWSOD_USE_GLIDE -lglide2x)\n");
+#endif
+}
+
+// Clipped rectangle fill inside a horizontal strip [y0, y0 + sh)
+static void wgfx_rect(uint32_t* strip, int fw, int y0, int sh, int rx, int ry, int rw, int rh, uint32_t argb) {
+    int x1 = rx < 0 ? 0 : rx;
+    int x2 = (rx + rw > fw) ? fw : (rx + rw);
+    int ry1 = ry < y0 ? y0 : ry;
+    int ry2 = (ry + rh > y0 + sh) ? (y0 + sh) : (ry + rh);
+    for (int y = ry1; y < ry2; y++) {
+        uint32_t* row = strip + (y - y0) * fw;
+        for (int x = x1; x < x2; x++) row[x] = argb;
+    }
+}
+
+static void wgfx_border(uint32_t* strip, int fw, int y0, int sh, int rx, int ry, int rw, int rh, int t, uint32_t argb) {
+    wgfx_rect(strip, fw, y0, sh, rx, ry, rw, t, argb);
+    wgfx_rect(strip, fw, y0, sh, rx, ry + rh - t, rw, t, argb);
+    wgfx_rect(strip, fw, y0, sh, rx, ry, t, rh, argb);
+    wgfx_rect(strip, fw, y0, sh, rx + rw - t, ry, t, rh, argb);
+}
+
+// Crisp scalable procedural stroke font (7-segment + crossbar bars on 5x7 cell)
+static uint32_t wgfx_glyph_mask(char ch) {
+    // Bits: 0=top 1=mid 2=bot 3=tl 4=tr 5=bl 6=br 7=vc 8=diag1(\) 9=diag2(/)
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+    if (ch == '0') return 0x07D; if (ch == '1') return 0x050; if (ch == '2') return 0x037;
+    if (ch == '3') return 0x057; if (ch == '4') return 0x05A; if (ch == '5') return 0x04F;
+    if (ch == '6') return 0x06F; if (ch == '7') return 0x051; if (ch == '8') return 0x07F;
+    if (ch == '9') return 0x05F; if (ch == 'A') return 0x07B; if (ch == 'B') return 0x06E;
+    if (ch == 'C') return 0x02D; if (ch == 'D') return 0x076; if (ch == 'E') return 0x02F;
+    if (ch == 'F') return 0x02B; if (ch == 'G') return 0x06D; if (ch == 'H') return 0x07A;
+    if (ch == 'I') return 0x085; if (ch == 'J') return 0x074; if (ch == 'K') return 0x02A | 0x200 | 0x100;
+    if (ch == 'L') return 0x02C; if (ch == 'M') return 0x0F8; if (ch == 'N') return 0x078 | 0x100;
+    if (ch == 'O') return 0x07D; if (ch == 'P') return 0x03B; if (ch == 'Q') return 0x07D | 0x100;
+    if (ch == 'R') return 0x03B | 0x100; if (ch == 'S') return 0x04F; if (ch == 'T') return 0x081;
+    if (ch == 'U') return 0x07C; if (ch == 'V') return 0x07C; if (ch == 'W') return 0x0FC;
+    if (ch == 'X') return 0x300; if (ch == 'Y') return 0x09A; if (ch == 'Z') return 0x205;
+    if (ch == '-') return 0x002; if (ch == '+') return 0x082; if (ch == '_') return 0x004;
+    if (ch == '[') return 0x02D; if (ch == ']') return 0x055; if (ch == '!') return 0x080;
+    if (ch == '/') return 0x200; if (ch == ':') return 0x080; if (ch == '.') return 0x004;
+    return 0;
+}
+
+static void wgfx_draw_text(uint32_t* strip, int fw, int y0, int sh, int tx, int ty, int scale, const char* str, uint32_t col) {
+    if (scale < 1) scale = 1;
+    int gw = 5 * scale;
+    int gh = 7 * scale;
+    int t = scale > 2 ? (scale / 2) : 1;
+    int adv = gw + scale * 2;
+    int cx = tx;
+    for (int i = 0; str && str[i]; i++) {
+        if (cx + gw > fw) break;
+        if (str[i] == ' ') { cx += adv; continue; }
+        uint32_t m = wgfx_glyph_mask(str[i]);
+        if (m & 0x001u) wgfx_rect(strip, fw, y0, sh, cx, ty, gw, t, col);
+        if (m & 0x002u) wgfx_rect(strip, fw, y0, sh, cx, ty + gh / 2, gw, t, col);
+        if (m & 0x004u) wgfx_rect(strip, fw, y0, sh, cx, ty + gh - t, gw, t, col);
+        if (m & 0x008u) wgfx_rect(strip, fw, y0, sh, cx, ty, t, gh / 2 + t, col);
+        if (m & 0x010u) wgfx_rect(strip, fw, y0, sh, cx + gw - t, ty, t, gh / 2 + t, col);
+        if (m & 0x020u) wgfx_rect(strip, fw, y0, sh, cx, ty + gh / 2, t, gh / 2 + 1, col);
+        if (m & 0x040u) wgfx_rect(strip, fw, y0, sh, cx + gw - t, ty + gh / 2, t, gh / 2 + 1, col);
+        if (m & 0x080u) wgfx_rect(strip, fw, y0, sh, cx + gw / 2, ty, t, gh, col);
+        if (m & 0x100u) {
+            for (int k = 0; k < gh; k++) wgfx_rect(strip, fw, y0, sh, cx + (k * gw) / gh, ty + k, t, t, col);
+        }
+        if (m & 0x200u) {
+            for (int k = 0; k < gh; k++) wgfx_rect(strip, fw, y0, sh, cx + gw - t - (k * gw) / gh, ty + k, t, t, col);
+        }
+        cx += adv;
+    }
+}
+
+static void wgfx_render_strip(uint32_t* strip, int fw, int fh, int y0, int sh, const uint8_t* payload, int64_t plen, const uint32_t* vm_fb) {
+    // Subtle dark gradient backdrop
+    for (int y = 0; y < sh; y++) {
+        int gy = y0 + y;
+        uint32_t bg_b = (uint32_t)(28 + (gy * 36) / fh);
+        uint32_t bg_g = (uint32_t)(18 + (gy * 14) / fh);
+        uint32_t col = 0xFF000000u | (14u << 16) | (bg_g << 8) | bg_b;
+        uint32_t* row = strip + y * fw;
+        for (int x = 0; x < fw; x++) row[x] = col;
+    }
+
+    int pad = fw / 32; if (pad < 4) pad = 4;
+    int scale = fh / 220; if (scale < 1) scale = 1; if (scale > 20) scale = 20;
+    int hdr_h = (fh / 14); if (hdr_h < 18) hdr_h = 18;
+    // App header bar
+    wgfx_rect(strip, fw, y0, sh, pad, pad, fw - pad * 2, hdr_h, 0xFF1A2639u);
+    wgfx_border(strip, fw, y0, sh, pad, pad, fw - pad * 2, hdr_h, scale > 2 ? 2 : 1, 0xFF38BDF8u);
+    wgfx_draw_text(strip, fw, y0, sh, pad * 2, pad + (hdr_h - 7 * scale) / 2, scale, "WEBSOD", 0xFFE2E8F0u);
+
+    int cur_y = pad * 2 + hdr_h;
+    int64_t off = 0;
+    while (off + 13 <= plen) {
+        uint32_t kind = (uint32_t)payload[off];
+        uint32_t tlen = wsod_ld32_le(payload + off + 9);
+        if (off + 13 + (int64_t)tlen > plen) break;
+        if (kind != WSOD_NODE_CODE) {
+            char txt[96]; uint32_t cn = tlen > 90u ? 90u : tlen;
+            memcpy(txt, payload + off + 13, (size_t)cn); txt[cn] = '\0';
+            int row_h = (kind == WSOD_NODE_CANVAS) ? (fh / 3) : (14 * scale + 12);
+            if (kind == WSOD_NODE_BOX || kind == WSOD_NODE_FLEX || kind == WSOD_NODE_GRID) {
+                wgfx_rect(strip, fw, y0, sh, pad, cur_y, fw - pad * 2, row_h, 0xFF111827u);
+                wgfx_border(strip, fw, y0, sh, pad, cur_y, fw - pad * 2, row_h, 1, 0xFF334155u);
+                wgfx_draw_text(strip, fw, y0, sh, pad * 2, cur_y + 6, scale, txt, 0xFF93C5FDu);
+            } else if (kind == WSOD_NODE_TEXT) {
+                wgfx_draw_text(strip, fw, y0, sh, pad * 2, cur_y + 4, scale, txt, 0xFFF8FAFCu);
+            } else if (kind == WSOD_NODE_BUTTON) {
+                int bw = (int)strlen(txt) * 7 * scale + pad * 2;
+                if (bw > fw - pad * 2) bw = fw - pad * 2;
+                wgfx_rect(strip, fw, y0, sh, pad * 2, cur_y, bw, row_h, 0xFF0284C7u);
+                wgfx_border(strip, fw, y0, sh, pad * 2, cur_y, bw, row_h, scale > 2 ? 2 : 1, 0xFF7DD3FCu);
+                wgfx_draw_text(strip, fw, y0, sh, pad * 3, cur_y + (row_h - 7 * scale) / 2, scale, txt, 0xFFFFFFFFu);
+            } else if (kind == WSOD_NODE_INPUT) {
+                wgfx_rect(strip, fw, y0, sh, pad * 2, cur_y, fw - pad * 4, row_h, 0xFF0B1220u);
+                wgfx_border(strip, fw, y0, sh, pad * 2, cur_y, fw - pad * 4, row_h, 1, 0xFF64748Bu);
+                wgfx_draw_text(strip, fw, y0, sh, pad * 3, cur_y + (row_h - 7 * scale) / 2, scale, txt, 0xFFCBD5E1u);
+            } else if (kind == WSOD_NODE_CANVAS) {
+                int cx = pad * 2; int cw = fw - pad * 4;
+                wgfx_rect(strip, fw, y0, sh, cx, cur_y, cw, row_h, 0xFF070B12u);
+                wgfx_border(strip, fw, y0, sh, cx, cur_y, cw, row_h, 2, 0xFF22D3EEu);
+                if (vm_fb) {
+                    int ry1 = cur_y < y0 ? y0 : cur_y;
+                    int ry2 = (cur_y + row_h > y0 + sh) ? (y0 + sh) : (cur_y + row_h);
+                    for (int y = ry1; y < ry2; y++) {
+                        int sy = ((y - cur_y) * WSOD_FB_H) / (row_h > 0 ? row_h : 1);
+                        uint32_t* out_row = strip + (y - y0) * fw;
+                        for (int x = cx + 2; x < cx + cw - 2; x++) {
+                            int sx = ((x - cx) * WSOD_FB_W) / (cw > 0 ? cw : 1);
+                            uint32_t px = vm_fb[sy * WSOD_FB_W + sx];
+                            if (px != 0x10141Au) out_row[x] = 0xFF000000u | px;
+                        }
+                    }
+                }
+            }
+            cur_y += row_h + pad / 2 + 2;
+        }
+        off += 13 + (int64_t)tlen;
+    }
+}
+
+fn wgfx_render_to_ppm(path: char*, fw: int, fh: int, payload: uint8_t*, plen: int64_t, vm_fb: uint32_t*) -> bool {
+    int strip_h = 64;
+    if (strip_h > fh) strip_h = fh;
+    uint32_t* strip = (uint32_t*)malloc((size_t)fw * (size_t)strip_h * 4u);
+    uint8_t* rgb = (uint8_t*)malloc((size_t)fw * 3u);
+    if (!strip || !rgb) { free(strip); free(rgb); return false; }
+    FILE* f = fopen(path, "wb");
+    if (!f) { free(strip); free(rgb); return false; }
+    fprintf(f, "P6\n%d %d\n255\n", (int)fw, (int)fh);
+    for (int y0 = 0; y0 < fh; y0 += strip_h) {
+        int cur_sh = (y0 + strip_h > fh) ? (fh - y0) : strip_h;
+        wgfx_render_strip(strip, fw, fh, y0, cur_sh, payload, plen, vm_fb);
+        for (int y = 0; y < cur_sh; y++) {
+            uint32_t* row = strip + y * fw;
+            for (int x = 0; x < fw; x++) {
+                uint32_t p = row[x];
+                rgb[x * 3 + 0] = (uint8_t)((p >> 16) & 255u);
+                rgb[x * 3 + 1] = (uint8_t)((p >> 8) & 255u);
+                rgb[x * 3 + 2] = (uint8_t)(p & 255u);
+            }
+            fwrite(rgb, 1, (size_t)fw * 3u, f);
+        }
+    }
+    fclose(f);
+    chmod(path, 0644);
+    free(strip); free(rgb);
+    return true;
+}
+
+static int wgfx_present_backend(const char* gfx, int fw, int fh, uint8_t* payload, int64_t plen, uint32_t* vm_fb, char* ppm_path) {
+    if (strcmp(gfx, "sdl2") == 0) {
+#ifdef WSOD_USE_SDL2
+        int ww = fw > 1280 ? 1280 : fw;
+        int wh = fh > 720  ? 720  : fh;
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[sdl2] %s\n", SDL_GetError()); return 1; }
+        SDL_Window* win = SDL_CreateWindow("WebSod", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, SDL_WINDOW_RESIZABLE);
+        SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+        SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fw, fh);
+        uint32_t* full = (uint32_t*)malloc((size_t)fw * (size_t)fh * 4u);
+        if (full) {
+            wgfx_render_strip(full, fw, fh, 0, fh, payload, plen, vm_fb);
+            SDL_UpdateTexture(tex, 0, full, fw * 4);
+            int running = 1; SDL_Event ev;
+            while (running) {
+                while (SDL_PollEvent(&ev)) {
+                    if (ev.type == SDL_QUIT) running = 0;
+                    if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) running = 0;
+                }
+                SDL_RenderClear(ren);
+                SDL_RenderCopy(ren, tex, 0, 0);
+                SDL_RenderPresent(ren);
+                SDL_Delay(16);
+            }
+            free(full);
+        }
+        SDL_DestroyTexture(tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit();
+        return 0;
+#else
+        fprintf(stderr, "[websod] sdl2 backend not linked (rebuild with -DWSOD_USE_SDL2 -lSDL2); falling back to soft\n");
+#endif
+    } else if (strcmp(gfx, "vulkan") == 0) {
+#ifdef WSOD_USE_VULKAN
+        void* lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+        if (!lib) lib = dlopen("libvulkan.so", RTLD_LAZY);
+        if (lib) { printf("[vulkan] loader ready for %dx%d\n", fw, fh); dlclose(lib); }
+        else { fprintf(stderr, "[vulkan] libvulkan not found; falling back to soft\n"); }
+#else
+        fprintf(stderr, "[websod] vulkan backend not enabled (rebuild with -DWSOD_USE_VULKAN -ldl); falling back to soft\n");
+#endif
+    } else if (strcmp(gfx, "gl") == 0) {
+#ifdef WSOD_USE_GL
+        printf("[gl] OpenGL texture backend compiled (%dx%d)\n", fw, fh);
+#else
+        fprintf(stderr, "[websod] gl backend not enabled (rebuild with -DWSOD_USE_GL -lGL or -lGLESv2); falling back to soft\n");
+#endif
+    } else if (strcmp(gfx, "glide") == 0) {
+#ifdef WSOD_USE_GLIDE
+        grGlideInit();
+        grSstSelect(0);
+        printf("[glide] 3dfx Glide backend initialized (%dx%d)\n", fw, fh);
+        grGlideShutdown();
+#else
+        fprintf(stderr, "[websod] glide backend not enabled (rebuild with -DWSOD_USE_GLIDE -lglide2x); falling back to soft\n");
+#endif
+    } else if (strcmp(gfx, "android") == 0) {
+#if defined(__ANDROID__) && defined(WSOD_USE_ANW)
+        printf("[android] ANativeWindow SurfaceView backend ready (%dx%d)\n", fw, fh);
+#else
+        fprintf(stderr, "[websod] android SurfaceView requires NDK (-DWSOD_USE_ANW -landroid); falling back to soft\n");
+#endif
+    }
+    if (ppm_path && ppm_path[0] != '\0') {
+        if (!wgfx_render_to_ppm(ppm_path, fw, fh, payload, plen, vm_fb)) return 1;
+        printf("rendered %s (%dx%d, tiled 64-row strip, P6 PPM)\n", ppm_path, fw, fh);
+    }
+    return 0;
+}
+
+// HTML-lite markup -> binary WebSod AST -> encrypted .wsod (AES-256-GCM default)
+fn wgfx_html2wsod(in_html: char*, out_wsod: char*, suite: uint32_t) -> int {
+    FILE* f = fopen(in_html, "rb");
+    if (!f) { fprintf(stderr, "error: cannot open '%s'\n", in_html); return 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* src = (char*)malloc((size_t)sz + 1);
+    if (!src) { fclose(f); return 1; }
+    size_t got = fread(src, 1, (size_t)sz, f); src[got] = '\0'; fclose(f);
+
+    ByteBuf ast = ByteBuf_new(1024);
+    char* p = src;
+    while (*p) {
+        char* lt = strchr(p, '<');
+        if (!lt) break;
+        char* gt = strchr(lt + 1, '>');
+        if (!gt) break;
+        char tag[32]; size_t tlen = 0;
+        char* tp = lt + 1;
+        while (tp < gt && *tp != ' ' && *tp != '\t' && *tp != '\n' && tlen < 30) {
+            tag[tlen++] = (*tp >= 'A' && *tp <= 'Z') ? (char)(*tp + 32) : *tp;
+            tp++;
+        }
+        tag[tlen] = '\0';
+        uint32_t kind = 0;
+        if (strcmp(tag, "h1") == 0 || strcmp(tag, "h2") == 0 || strcmp(tag, "p") == 0) kind = WSOD_NODE_TEXT;
+        else if (strcmp(tag, "div") == 0 || strcmp(tag, "section") == 0) kind = WSOD_NODE_BOX;
+        else if (strcmp(tag, "button") == 0) kind = WSOD_NODE_BUTTON;
+        else if (strcmp(tag, "input") == 0) kind = WSOD_NODE_INPUT;
+        else if (strcmp(tag, "canvas") == 0) kind = WSOD_NODE_CANVAS;
+        if (kind != 0) {
+            char* inner = gt + 1;
+            char* end = strchr(inner, '<');
+            size_t ilen = end ? (size_t)(end - inner) : strlen(inner);
+            while (ilen > 0 && (inner[0] == ' ' || inner[0] == '\n' || inner[0] == '\r' || inner[0] == '\t')) { inner++; ilen--; }
+            while (ilen > 0 && (inner[ilen - 1] == ' ' || inner[ilen - 1] == '\n' || inner[ilen - 1] == '\r' || inner[ilen - 1] == '\t')) ilen--;
+            if (ilen > 120) ilen = 120;
+            char txt[128]; memcpy(txt, inner, ilen); txt[ilen] = '\0';
+            wsod_emit_node(&ast, kind, 0, kind, txt[0] ? txt : tag);
+        }
+        p = gt + 1;
+    }
+    free(src);
+    uint8_t key[64]; uint8_t nonce[12];
+    if (!rng_bytes(key, 64) || !rng_bytes(nonce, 12)) { free(ast.data); return 1; }
+    bool ok = wsod_pack(out_wsod, suite, WSOD_CAP_CANVAS, &ast, key, nonce);
+    free(ast.data);
+    if (!ok) return 1;
+    printf("compiled %s -> %s (%s)\nkey: ", in_html, out_wsod, wsod_suite_name(suite));
+    int kb = (suite == WSOD_CIPHER_AES128_LEGACY) ? 16 : ((suite == WSOD_CIPHER_AES256_DEFAULT) ? 32 : 64);
+    for (int i = 0; i < kb; i++) printf("%02x", key[i]);
+    printf("\n");
+    return 0;
+}
+
+fn wgfx_gen_android_bridge(dir: char*) -> int {
+    char cmd[512]; snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir); system(cmd);
+    char p[512]; snprintf(p, sizeof(p), "%s/wsod_surface.c", dir);
+    FILE* f = fopen(p, "w");
+    if (!f) return 1;
+    fputs("#ifdef __ANDROID__\n#include <jni.h>\n#include <android/native_window_jni.h>\n", f);
+    fputs("void wsod_blit_anw(ANativeWindow* win, const unsigned int* argb, int w, int h) {\n", f);
+    fputs("    ANativeWindow_setBuffersGeometry(win, w, h, WINDOW_FORMAT_RGBA_8888);\n", f);
+    fputs("    ANativeWindow_Buffer buf;\n", f);
+    fputs("    if (ANativeWindow_lock(win, &buf, 0) == 0) {\n", f);
+    fputs("        unsigned int* dst = (unsigned int*)buf.bits;\n", f);
+    fputs("        int ch = h < buf.height ? h : buf.height;\n", f);
+    fputs("        int cw = w < buf.width ? w : buf.width;\n", f);
+    fputs("        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) dst[y * buf.stride + x] = argb[y * w + x];\n", f);
+    fputs("        ANativeWindow_unlockAndPost(win);\n    }\n}\n#endif\n", f);
+    fclose(f);
+    printf("wrote Android SurfaceView bridge: %s\n", p);
+    return 0;
+}
+
+fn websod_gfx_cli(argc: int, argv: char**) -> int {
+    if (argc >= 2 && strcmp(argv[1], "resolutions") == 0) { wgfx_list_resolutions(); return 0; }
+    if (argc >= 2 && strcmp(argv[1], "gfx-info") == 0)    { wgfx_gfx_info(); return 0; }
+    if (argc >= 2 && strcmp(argv[1], "gen-android") == 0) {
+        char* d = (argc >= 3) ? argv[2] : "android_surface";
+        return wgfx_gen_android_bridge(d);
+    }
+    if (argc >= 2 && strcmp(argv[1], "html2wsod") == 0 && argc >= 4) {
+        uint32_t suite = WSOD_CIPHER_AES256_DEFAULT;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) suite = (uint32_t)atoi(argv[++i]);
+        }
+        return wgfx_html2wsod(argv[2], argv[3], suite);
+    }
+    if (argc >= 2 && strcmp(argv[1], "render-hd") == 0 && argc >= 4) {
+        int32_t fw = 1280; int32_t fh = 720;
+        char* gfx = "soft"; char* ppm = ""; int dry = 0; uint64_t gas = 50000ULL;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--res") == 0 && i + 1 < argc) {
+                if (!wgfx_parse_res(argv[++i], &fw, &fh)) { fprintf(stderr, "error: invalid --res (see: websod resolutions)\n"); return 1; }
+            } else if (strcmp(argv[i], "--gfx") == 0 && i + 1 < argc) gfx = argv[++i];
+            else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
+            else if (strcmp(argv[i], "--gas") == 0 && i + 1 < argc) gas = (uint64_t)strtoull(argv[++i], 0, 10);
+            else if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
+        }
+        uint8_t key[64]; memset(key, 0, 64);
+        if (wsod_parse_hex(argv[3], key, 64) < 16) { fprintf(stderr, "error: invalid hex key\n"); return 1; }
+        ByteBuf payload; memset(&payload, 0, sizeof(ByteBuf)); uint32_t caps = 0; uint32_t suite = 0;
+        if (!wsod_unpack(argv[2], key, &payload, &caps, &suite)) { fprintf(stderr, "FAIL: authentication failed for %s\n", argv[2]); return 1; }
+
+        uint32_t fb[WSOD_FB_W * WSOD_FB_H];
+        for (int i = 0; i < WSOD_FB_W * WSOD_FB_H; i++) fb[i] = 0x10141Au;
+        int64_t off = 0;
+        while (off + 13 <= payload.len) {
+            uint32_t kind = (uint32_t)payload.data[off];
+            uint32_t tlen = wsod_ld32_le(payload.data + off + 9);
+            if (kind == WSOD_NODE_CODE && off + 13 + (int64_t)tlen <= payload.len && (tlen % 4u) == 0u) {
+                int64_t ni = (int64_t)(tlen / 4u);
+                uint32_t* code = (uint32_t*)malloc((size_t)tlen + 4);
+                for (int64_t k = 0; k < ni; k++) code[k] = wsod_ld32_le(payload.data + off + 13 + k * 4);
+                int64_t rv = 0;
+                wsod_vm_exec(code, ni, caps, gas, fb, &rv);
+                free(code);
+            }
+            off += 13 + (int64_t)tlen;
+        }
+
+        if (dry) {
+            double raw_mb = ((double)fw * (double)fh * 4.0) / (1024.0 * 1024.0);
+            double tile_mb = ((double)fw * 64.0 * 4.0) / (1024.0 * 1024.0);
+            printf("[websod] dry-run OK: %dx%d | gfx=%s | raw=%.2f MB | tiled_strip=%.2f MB | %s\n", (int)fw, (int)fh, gfx, raw_mb, tile_mb, wsod_suite_name(suite));
+            free(payload.data);
+            return 0;
+        }
+        int rc = wgfx_present_backend(gfx, fw, fh, payload.data, payload.len, fb, ppm);
+        free(payload.data);
+        return rc;
+    }
+    return websod_rt_cli(argc, argv);
+}

@@ -24,3 +24,6 @@ apply_and_rebuild.sh
 ship_websod_and_pure.sh
 fix_bench_and_test_all.sh
 build_apk/
+upgrade_v3.sh
+finish_v3_and_ndk.sh
+add_ide_wsod2sdp_and_fix.sh

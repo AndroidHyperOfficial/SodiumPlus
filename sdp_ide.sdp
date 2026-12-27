@@ -1,0 +1,276 @@
+// SodiumPlus IDE Support (sdp_ide.sdp)
+// 1. Built-in split-pane terminal IDE (file explorer + syntax highlight + Build/Run/Fmt)
+// 2. VS Code extension + workspace task generator (`sodiumplus ide setup-vscode`)
+
+import sdp_std;
+#include <termios.h>
+
+static struct termios sdp_ide_orig;
+
+static void sdp_ide_restore(void) {
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &sdp_ide_orig);
+    printf("\x1b[?25h\x1b[0m\n");
+}
+
+static bool sdp_ide_is_kw(const char* w, size_t n) {
+    const char* kws[18] = {
+        "fn","let","mut","if","else","while","for","in","return",
+        "struct","impl","enum","import","say","true","false","defer","match"
+    };
+    for (int i = 0; i < 18; i++) {
+        if (strlen(kws[i]) == n && strncmp(w, kws[i], n) == 0) return true;
+    }
+    return false;
+}
+
+static void sdp_ide_print_hl(const char* line) {
+    size_t i = 0; size_t len = strlen(line);
+    while (i < len) {
+        if (line[i] == '/' && line[i + 1] == '/') {
+            printf("\x1b[32m%s\x1b[0m", line + i);
+            return;
+        }
+        if (line[i] == '"') {
+            printf("\x1b[33m\""); i++;
+            while (i < len && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < len) { putchar(line[i]); i++; }
+                putchar(line[i]); i++;
+            }
+            if (i < len) { putchar('"'); i++; }
+            printf("\x1b[0m");
+            continue;
+        }
+        if ((line[i] >= '0' && line[i] <= '9')) {
+            printf("\x1b[35m");
+            while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == 'x' || line[i] == 'X' || (line[i] >= 'a' && line[i] <= 'f') || (line[i] >= 'A' && line[i] <= 'F'))) {
+                putchar(line[i]); i++;
+            }
+            printf("\x1b[0m");
+            continue;
+        }
+        if ((line[i] >= 'a' && line[i] <= 'z') || (line[i] >= 'A' && line[i] <= 'Z') || line[i] == '_') {
+            size_t st = i;
+            while (i < len && ((line[i] >= 'a' && line[i] <= 'z') || (line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= '0' && line[i] <= '9') || line[i] == '_')) i++;
+            if (sdp_ide_is_kw(line + st, i - st)) {
+                printf("\x1b[36;1m%.*s\x1b[0m", (int)(i - st), line + st);
+            } else {
+                printf("%.*s", (int)(i - st), line + st);
+            }
+            continue;
+        }
+        putchar(line[i]); i++;
+    }
+}
+
+static int sdp_ide_scan_files(char files[32][64]) {
+    DIR* d = opendir("."); if (!d) return 0;
+    struct dirent* e; int cnt = 0;
+    while ((e = readdir(d)) != 0 && cnt < 32) {
+        const char* nm = e->d_name;
+        if (nm[0] == '.') continue;
+        size_t l = strlen(nm);
+        if ((l > 4 && strcmp(nm + l - 4, ".sdp") == 0) ||
+            (l > 5 && strcmp(nm + l - 5, ".wsod") == 0) ||
+            (l > 5 && strcmp(nm + l - 5, ".toml") == 0) ||
+            (l > 5 && strcmp(nm + l - 5, ".html") == 0)) {
+            strncpy(files[cnt++], nm, 63);
+        }
+    }
+    closedir(d);
+    return cnt;
+}
+
+static int sdp_ide_load_buf(const char* path, char lines[512][256]) {
+    memset(lines, 0, 512 * 256);
+    FILE* f = fopen(path, "r");
+    if (!f) return 1;
+    int cnt = 0;
+    while (cnt < 512 && fgets(lines[cnt], 256, f)) {
+        lines[cnt][strcspn(lines[cnt], "\r\n")] = '\0';
+        cnt++;
+    }
+    fclose(f);
+    if (cnt == 0) cnt = 1;
+    return cnt;
+}
+
+static bool sdp_ide_save_buf(const char* path, char lines[512][256], int cnt) {
+    FILE* f = fopen(path, "w");
+    if (!f) return false;
+    for (int i = 0; i < cnt; i++) fprintf(f, "%s\n", lines[i]);
+    fclose(f);
+    return true;
+}
+
+fn sdp_ide_open(start_file: char*) -> int {
+    char files[32][64];
+    memset(files, 0, sizeof(files));
+    int fcnt = sdp_ide_scan_files(files);
+    int cur_f = 0;
+    char active[128];
+    if (start_file && start_file[0] != '\0') {
+        strncpy(active, start_file, 127);
+        for (int i = 0; i < fcnt; i++) if (strcmp(files[i], active) == 0) cur_f = i;
+    } else if (fcnt > 0) {
+        strncpy(active, files[0], 127);
+    } else {
+        strcpy(active, "main.sdp");
+    }
+
+    char lines[512][256];
+    int lcnt = sdp_ide_load_buf(active, lines);
+    int cx = 0; int cy = 0; int scroll = 0; int dirty = 0;
+    char status[160] = "^S Save | ^B Build | ^R Run | ^N NextFile | ^Q Quit";
+
+    tcgetattr(STDIN_FILENO, &sdp_ide_orig);
+    atexit(sdp_ide_restore);
+    struct termios raw = sdp_ide_orig;
+    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(OPOST);
+    raw.c_cflag |= (CS8);
+    raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+
+    int view_rows = 20;
+    while (1) {
+        if (cy < scroll) scroll = cy;
+        if (cy >= scroll + view_rows) scroll = cy - view_rows + 1;
+        printf("\x1b[2J\x1b[H");
+        printf("\x1b[7m SodiumPlus IDE | %s%s | Ln %d Col %d | %s \x1b[0m\r\n", active, dirty ? " *" : "", cy + 1, cx + 1, status);
+        for (int r = 0; r < view_rows; r++) {
+            int li = scroll + r;
+            if (r < fcnt) {
+                if (r == cur_f) printf("\x1b[44;37m %-16.16s\x1b[0m|", files[r]);
+                else printf("\x1b[90m %-16.16s\x1b[0m|", files[r]);
+            } else {
+                printf("                 |");
+            }
+            if (li < lcnt) {
+                printf("\x1b[90m%3d \x1b[0m", li + 1);
+                sdp_ide_print_hl(lines[li]);
+            }
+            printf("\r\n");
+        }
+        printf("\x1b[%d;%dH", (cy - scroll) + 2, cx + 23);
+        fflush(stdout);
+
+        char c = 0;
+        if (read(STDIN_FILENO, &c, 1) != 1) break;
+        if (c == 17) break; // Ctrl+Q
+        if (c == 19) { // Ctrl+S
+            if (sdp_ide_save_buf(active, lines, lcnt)) { dirty = 0; snprintf(status, sizeof(status), "saved %s", active); }
+            else snprintf(status, sizeof(status), "save failed");
+        } else if (c == 2 || c == 18) { // Ctrl+B Build / Ctrl+R Run
+            sdp_ide_save_buf(active, lines, lcnt); dirty = 0;
+            char cmd[320];
+            if (c == 2) snprintf(cmd, sizeof(cmd), "./sodiumplus \"%s\" -o ./.ide_out >/tmp/.ide_log 2>&1", active);
+            else        snprintf(cmd, sizeof(cmd), "./sodiumplus \"%s\" -o ./.ide_out >/tmp/.ide_log 2>&1 && ./.ide_out >>/tmp/.ide_log 2>&1", active);
+            int rc = system(cmd);
+            snprintf(status, sizeof(status), "%s rc=%d (see /tmp/.ide_log)", c == 2 ? "build" : "run", rc);
+        } else if (c == 14 && fcnt > 0) { // Ctrl+N Next file
+            if (dirty) sdp_ide_save_buf(active, lines, lcnt);
+            cur_f = (cur_f + 1) % fcnt;
+            strncpy(active, files[cur_f], 127);
+            lcnt = sdp_ide_load_buf(active, lines);
+            cx = 0; cy = 0; scroll = 0; dirty = 0;
+            snprintf(status, sizeof(status), "opened %s", active);
+        } else if (c == '\r' || c == '\n') {
+            if (lcnt < 511) {
+                for (int i = lcnt; i > cy + 1; i--) strcpy(lines[i], lines[i - 1]);
+                strcpy(lines[cy + 1], &lines[cy][cx]);
+                lines[cy][cx] = '\0';
+                lcnt++; cy++; cx = 0; dirty = 1;
+            }
+        } else if (c == 127 || c == 8) {
+            if (cx > 0) { memmove(&lines[cy][cx - 1], &lines[cy][cx], strlen(&lines[cy][cx]) + 1); cx--; dirty = 1; }
+            else if (cy > 0) {
+                int pl = (int)strlen(lines[cy - 1]);
+                strncat(lines[cy - 1], lines[cy], 254 - (size_t)pl);
+                for (int i = cy; i < lcnt - 1; i++) strcpy(lines[i], lines[i + 1]);
+                lcnt--; cy--; cx = pl; dirty = 1;
+            }
+        } else if (c == 27) {
+            char sq[2];
+            if (read(STDIN_FILENO, &sq[0], 1) == 1 && read(STDIN_FILENO, &sq[1], 1) == 1 && sq[0] == '[') {
+                if (sq[1] == 'A' && cy > 0) cy--;
+                if (sq[1] == 'B' && cy < lcnt - 1) cy++;
+                if (sq[1] == 'C' && cx < (int)strlen(lines[cy])) cx++;
+                if (sq[1] == 'D' && cx > 0) cx--;
+                if (cx > (int)strlen(lines[cy])) cx = (int)strlen(lines[cy]);
+            }
+        } else if (c >= 32 && c <= 126) {
+            int ln = (int)strlen(lines[cy]);
+            if (ln < 254) {
+                memmove(&lines[cy][cx + 1], &lines[cy][cx], (size_t)(ln - cx + 1));
+                lines[cy][cx] = c; cx++; dirty = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn sdp_ide_setup_vscode(void) -> int {
+    mkdir(".vscode", 0755);
+    mkdir("sodiumplus-vscode", 0755);
+    mkdir("sodiumplus-vscode/syntaxes", 0755);
+
+    FILE* t = fopen(".vscode/tasks.json", "w");
+    if (t) {
+        fputc(123, t);
+        fputs("\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    ", t);
+        fputc(123, t);
+        fputs(" \"label\": \"SodiumPlus: Build\", \"type\": \"shell\", \"command\": \"./sodiumplus $", t); fputc(123,t); fputs("file",t); fputc(125,t); fputs(" -o $",t); fputc(123,t); fputs("fileDirname",t); fputc(125,t); fputs("/$",t); fputc(123,t); fputs("fileBasenameNoExtension",t); fputc(125,t); fputs("\" ",t);
+        fputc(125, t); fputs(",\n    ", t);
+        fputc(123, t);
+        fputs(" \"label\": \"SodiumPlus: Run\", \"type\": \"shell\", \"command\": \"./sodiumplus run $", t); fputc(123,t); fputs("file",t); fputc(125,t); fputs("\" ",t);
+        fputc(125, t); fputs(",\n    ", t);
+        fputc(123, t);
+        fputs(" \"label\": \"WebSod: Self-Test\", \"type\": \"shell\", \"command\": \"./sodiumplus websod selftest && ./sodiumplus websod sandbox-test\" ", t);
+        fputc(125, t); fputs("\n  ]\n", t);
+        fputc(125, t); fputc('\n', t);
+        fclose(t);
+    }
+
+    FILE* p = fopen("sodiumplus-vscode/package.json", "w");
+    if (p) {
+        fputc(123, p);
+        fputs("\n  \"name\": \"sodiumplus-lang\",\n  \"displayName\": \"SodiumPlus\",\n  \"version\": \"2.0.0\",\n", p);
+        fputs("  \"engines\": ", p); fputc(123, p); fputs(" \"vscode\": \"^1.70.0\" ", p); fputc(125, p); fputs(",\n", p);
+        fputs("  \"contributes\": ", p); fputc(123, p);
+        fputs("\n    \"languages\": [ ", p); fputc(123, p);
+        fputs(" \"id\": \"sodiumplus\", \"aliases\": [\"SodiumPlus\", \"sdp\"], \"extensions\": [\".sdp\"] ", p);
+        fputc(125, p); fputs(" ],\n", p);
+        fputs("    \"grammars\": [ ", p); fputc(123, p);
+        fputs(" \"language\": \"sodiumplus\", \"scopeName\": \"source.sdp\", \"path\": \"./syntaxes/sdp.tmLanguage.json\" ", p);
+        fputc(125, p); fputs(" ]\n  ", p); fputc(125, p);
+        fputs("\n", p); fputc(125, p); fputc('\n', p);
+        fclose(p);
+    }
+
+    FILE* g = fopen("sodiumplus-vscode/syntaxes/sdp.tmLanguage.json", "w");
+    if (g) {
+        fputc(123, g);
+        fputs("\n  \"scopeName\": \"source.sdp\",\n  \"patterns\": [\n    ", g);
+        fputc(123, g); fputs(" \"name\": \"comment.line.double-slash.sdp\", \"match\": \"//.*$\" ", g); fputc(125, g); fputs(",\n    ", g);
+        fputc(123, g); fputs(" \"name\": \"string.quoted.double.sdp\", \"match\": \"\\\"([^\\\\\\\"]|\\\\.)*\\\"\" ", g); fputc(125, g); fputs(",\n    ", g);
+        fputc(123, g); fputs(" \"name\": \"keyword.control.sdp\", \"match\": \"\\\\b(fn|let|mut|if|else|while|for|in|return|struct|impl|enum|import|say|defer|match|true|false)\\\\b\" ", g); fputc(125, g); fputs(",\n    ", g);
+        fputc(123, g); fputs(" \"name\": \"constant.numeric.sdp\", \"match\": \"\\\\b(0x[0-9a-fA-F]+|[0-9]+)\\\\b\" ", g); fputc(125, g);
+        fputs("\n  ]\n", g); fputc(125, g); fputc('\n', g);
+        fclose(g);
+    }
+
+    printf("ide: generated .vscode/tasks.json and sodiumplus-vscode/ extension\n");
+    return 0;
+}
+
+fn sdp_ide_cli(argc: int, argv: char**) -> int {
+    if (argc >= 2 && strcmp(argv[1], "setup-vscode") == 0) return sdp_ide_setup_vscode();
+    if (argc >= 2 && strcmp(argv[1], "help") == 0) {
+        printf("SodiumPlus IDE\n");
+        printf("  sodiumplus ide [file.sdp]     Open split-pane terminal IDE\n");
+        printf("  sodiumplus ide setup-vscode   Generate .vscode/tasks.json & syntax extension\n");
+        return 0;
+    }
+    char* target = (argc >= 2) ? argv[1] : "";
+    return sdp_ide_open(target);
+}

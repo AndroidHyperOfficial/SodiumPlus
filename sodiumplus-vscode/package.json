@@ -1,0 +1,10 @@
+{
+  "name": "sodiumplus-lang",
+  "displayName": "SodiumPlus",
+  "version": "2.0.0",
+  "engines": { "vscode": "^1.70.0" },
+  "contributes": {
+    "languages": [ { "id": "sodiumplus", "aliases": ["SodiumPlus", "sdp"], "extensions": [".sdp"] } ],
+    "grammars": [ { "language": "sodiumplus", "scopeName": "source.sdp", "path": "./syntaxes/sdp.tmLanguage.json" } ]
+  }
+}

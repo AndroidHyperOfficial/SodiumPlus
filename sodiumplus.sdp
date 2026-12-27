@@ -10,6 +10,12 @@ import nativevm_turbo;
 import sdp_x86;
 import sdp_ppc64;
 import sdp_cross;
+import sdp_os_targets;
+import websod_gfx;
+import spm;
+import sdp_ndk;
+import wsod2sdp;
+import sdp_ide;
 #include <termios.h>
 
 enum TokenKind {
@@ -360,6 +366,14 @@ impl CompilerState {
                         mf = fopen(mod_path, "rb");
                     }
                     if (!mf) {
+                        snprintf(mod_path, sizeof(mod_path), "spm_modules/%s/%s.sdp", mod_name, mod_name);
+                        mf = fopen(mod_path, "rb");
+                    }
+                    if (!mf) {
+                        snprintf(mod_path, sizeof(mod_path), "spm_modules/%s/src/%s.sdp", mod_name, mod_name);
+                        mf = fopen(mod_path, "rb");
+                    }
+                    if (!mf) {
                         snprintf(mod_path, sizeof(mod_path), "deps/%s.sdp", mod_name);
                         mf = fopen(mod_path, "rb");
                     }
@@ -378,10 +392,17 @@ impl CompilerState {
 
                         Lexer mlx;
                         Lexer_init(&mlx, mbuf);
-                        Token* mtoks = (Token*)calloc(65536, sizeof(Token));
+                        int mcap = 4096;
+                        Token* mtoks = (Token*)malloc((size_t)mcap * sizeof(Token));
                         if (!mtoks) { fclose(mf); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
                         int mcnt = 0;
-                        while (mcnt < 65535) {
+                        while (1) {
+                            if (mcnt >= mcap - 1) {
+                                int ncap = mcap * 2;
+                                Token* nt = (Token*)realloc(mtoks, (size_t)ncap * sizeof(Token));
+                                if (!nt) { free(mtoks); fclose(mf); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
+                                mtoks = nt; mcap = ncap;
+                            }
                             mtoks[mcnt] = Lexer_next(&mlx);
                             if (mtoks[mcnt].kind == TK_EOF) break;
                             mcnt++;
@@ -1036,7 +1057,7 @@ fn sdp_host_arch() -> char* {
 fn sdp_print_help(void) {
     printf("SodiumPlus 2.0 (%s)\n", sdp_host_arch());
     printf("Usage:\n");
-    printf("  sodiumplus <file.sdp> [-o out] [--arch armv7|armv6|arm64|x64|x86|riscv64|riscv32|ppc64|ppc32|m68k]\n");
+    printf("  sodiumplus <file.sdp> [-o out] [--arch <t>] [--os linux|freebsd|openbsd|macos|amigaos|windows|android]\n");
     printf("  sodiumplus build                        Build src/main.sdp into ./build/app\n");
     printf("  sodiumplus run [file.sdp]               Compile and run\n");
     printf("  sodiumplus check <file.sdp>             Syntax check\n");
@@ -1047,13 +1068,17 @@ fn sdp_print_help(void) {
     printf("  sodiumplus disasm <binary>              Inspect binary size and disassembly\n");
     printf("  sodiumplus clean                        Remove build/, .pb_work/, *.bak, *.nvmc\n");
     printf("  sodiumplus init <name>                  Create a new project directory\n");
-    printf("  sodiumplus add <git-url>                Clone a package into deps/\n");
+    printf("  sodiumplus spm <cmd>                    init | add | install | remove | list | update | search\n");
+    printf("  sodiumplus ndk <cmd>                    selftest | info | new-app <name> | build-so <c> <so>\n");
+    printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
+    printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
+    printf("  sodiumplus tutorial                     Show SodiumPlus tutorial location\n");
     printf("  sodiumplus edit <file.sdp>              Open terminal editor\n");
     printf("  sodiumplus repl                         Start interactive REPL\n");
     printf("  sodiumplus win64 <file.sdp> [out.exe]   Emit Windows PE32+ executable\n");
     printf("  sodiumplus apk <file.sdp> [out.apk]     Emit Android APK\n");
     printf("  sodiumplus --flat <in.sdp> <out.bin>    Emit bare-metal ARM32 flat binary\n");
-    printf("  sodiumplus websod <cmd>                 selftest | sandbox-test | demo-app [out] | inspect | verify | run <f> <key>\n");
+    printf("  sodiumplus websod <cmd>                 selftest | sandbox-test | resolutions | gfx-info | html2wsod | render-hd | gen-android\n");
     printf("  sodiumplus version                      Show version and host architecture\n");
 }
 
@@ -1154,6 +1179,10 @@ fn main(argc: int, argv: char**) -> int {
     }
     if (strcmp(argv[1], "build") == 0) return sdp_cmd_build();
     if (strcmp(argv[1], "clean") == 0) return sdp_cmd_clean();
+    if (strcmp(argv[1], "spm") == 0) return spm_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "ndk") == 0) return sdp_ndk_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "ide") == 0) return sdp_ide_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "tutorial") == 0) { printf("See TUTORIAL.md for the full SodiumPlus & WebSod guide.\n"); return 0; }
     if (strcmp(argv[1], "fmt") == 0 && argc >= 3) return sdp_fmt_file(argv[2]);
     if (strcmp(argv[1], "doc") == 0 && argc >= 3) return sdp_doc_file(argv[2]);
     if (strcmp(argv[1], "disasm") == 0 && argc >= 3) return sdp_cmd_disasm(argv[2]);
@@ -1174,7 +1203,10 @@ fn main(argc: int, argv: char**) -> int {
         return 1;
     }
 
-    if (strcmp(argv[1], "websod") == 0) { return websod_rt_cli(argc - 1, argv + 1); }
+    if (strcmp(argv[1], "websod") == 0) { if (argc >= 3 && strcmp(argv[2], "wsod2sdp") == 0 && argc >= 5) {
+            return wsod2sdp_convert(argv[3], argv[4], argc >= 6 ? argv[5] : "");
+        }
+        return websod_gfx_cli(argc - 1, argv + 1); }
     
     
     
@@ -1265,9 +1297,15 @@ fn main(argc: int, argv: char**) -> int {
     char stem[256]; get_stem(argv[1], stem, sizeof(stem));
     char out_path[300]; snprintf(out_path, sizeof(out_path), "./%s", stem);
     char target_arch[64] = "native";
+    char target_os[32] = "linux";
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) snprintf(out_path, sizeof(out_path), "%s", argv[++i]);
         else if ((strcmp(argv[i], "--target") == 0 || strcmp(argv[i], "--arch") == 0) && i + 1 < argc) snprintf(target_arch, sizeof(target_arch), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--os") == 0 && i + 1 < argc) snprintf(target_os, sizeof(target_os), "%s", argv[++i]);
+    }
+    if (strcmp(target_os, "linux") != 0) {
+        if (!ost_compile_target(argv[1], out_path, target_os, target_arch)) return 1;
+        return 0;
     }
     FILE* pf = fopen(argv[1], "rb");
     bool need_c = false;

@@ -1,0 +1,137 @@
+// wsod2sdp: Decrypt, verify, and decompile a WebSod (.wsod) container into clean .sdp source
+
+import websod_gfx;
+
+static const char* w2s_node_const(uint32_t kind) {
+    if (kind == WSOD_NODE_BOX)    return "WSOD_NODE_BOX";
+    if (kind == WSOD_NODE_FLEX)   return "WSOD_NODE_FLEX";
+    if (kind == WSOD_NODE_GRID)   return "WSOD_NODE_GRID";
+    if (kind == WSOD_NODE_TEXT)   return "WSOD_NODE_TEXT";
+    if (kind == WSOD_NODE_BUTTON) return "WSOD_NODE_BUTTON";
+    if (kind == WSOD_NODE_INPUT)  return "WSOD_NODE_INPUT";
+    if (kind == WSOD_NODE_CANVAS) return "WSOD_NODE_CANVAS";
+    if (kind == WSOD_NODE_STYLE)  return "WSOD_NODE_STYLE";
+    return "WSOD_NODE_BOX";
+}
+
+static const char* w2s_op_name(uint32_t op) {
+    if (op == 0x01u) return "NOP";
+    if (op == 0x02u) return "MOV";
+    if (op == 0x03u) return "LOAD_I16";
+    if (op == 0x10u) return "ADD";
+    if (op == 0x11u) return "SUB";
+    if (op == 0x12u) return "MUL";
+    if (op == 0x13u) return "DIV";
+    if (op == 0x14u) return "ADDI";
+    if (op == 0x15u) return "MOD";
+    if (op == 0x16u) return "AND";
+    if (op == 0x17u) return "OR";
+    if (op == 0x18u) return "XOR";
+    if (op == 0x19u) return "SHL";
+    if (op == 0x1Au) return "SHR";
+    if (op == 0x1Cu) return "NEG";
+    if (op == 0x20u) return "LT";
+    if (op == 0x21u) return "EQ";
+    if (op == 0x22u) return "GT";
+    if (op == 0x23u) return "LE";
+    if (op == 0x30u) return "JMP";
+    if (op == 0x31u) return "JMP_IF";
+    if (op == 0x41u) return "RET";
+    if (op == 0x70u) return "MEM_LD";
+    if (op == 0x71u) return "MEM_ST";
+    if (op == 0x80u) return "CAP_CALL";
+    if (op == 0xFFu) return "HALT";
+    return "UNKNOWN";
+}
+
+static void w2s_fprint_escaped(FILE* f, const uint8_t* data, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+        if (c == '"')       fputs("\\\"", f);
+        else if (c == '\\') fputs("\\\\", f);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\r') fputs("\\r", f);
+        else if (c == '\t') fputs("\\t", f);
+        else if (c >= 32 && c <= 126) fputc((int)c, f);
+        else fprintf(f, "\\x%02x", c);
+    }
+}
+
+fn wsod2sdp_convert(in_wsod: char*, hex_key: char*, out_sdp: char*) -> int {
+    uint8_t key[64]; memset(key, 0, 64);
+    if (wsod_parse_hex(hex_key, key, 64) < 16) {
+        fprintf(stderr, "wsod2sdp: hex key must be at least 32 hex chars\n");
+        return 1;
+    }
+    ByteBuf payload; memset(&payload, 0, sizeof(ByteBuf));
+    uint32_t caps = 0; uint32_t suite = 0;
+    if (!wsod_unpack(in_wsod, key, &payload, &caps, &suite)) {
+        fprintf(stderr, "wsod2sdp: failed to decrypt/verify '%s'\n", in_wsod);
+        return 1;
+    }
+
+    FILE* out = stdout;
+    bool close_out = false;
+    if (out_sdp && out_sdp[0] != '\0') {
+        out = fopen(out_sdp, "w");
+        if (!out) { free(payload.data); fprintf(stderr, "wsod2sdp: cannot write '%s'\n", out_sdp); return 1; }
+        close_out = true;
+    }
+
+    fprintf(out, "// Decompiled from %s by sodiumplus wsod2sdp\n", in_wsod);
+    fprintf(out, "// Original cipher: 0x%02x %s | caps: 0x%02x\n\n", suite, wsod_suite_name(suite), caps);
+    fputs("import sdp_std;\nimport websod;\nimport websod_runtime;\n\n", out);
+    fputs("fn main() -> int ", out); fputc(123, out); fputc('\n', out);
+    fputs("    ByteBuf ast = ByteBuf_new(512);\n", out);
+
+    int64_t off = 0;
+    int code_blk = 0;
+    while (off + 13 <= payload.len) {
+        uint32_t kind   = (uint32_t)payload.data[off];
+        uint32_t parent = wsod_ld32_le(payload.data + off + 1);
+        uint32_t style  = wsod_ld32_le(payload.data + off + 5);
+        uint32_t tlen   = wsod_ld32_le(payload.data + off + 9);
+        if (off + 13 + (int64_t)tlen > payload.len) break;
+        const uint8_t* data = payload.data + off + 13;
+
+        if (kind == WSOD_NODE_CODE && (tlen % 4u) == 0u) {
+            uint32_t ni = tlen / 4u;
+            fprintf(out, "\n    // Disassembled WebSod bytecode block %d (%u insns)\n", code_blk, ni);
+            fprintf(out, "    uint32_t code_%d[%u];\n", code_blk, ni > 0 ? ni : 1);
+            for (uint32_t k = 0; k < ni; k++) {
+                uint32_t ins = wsod_ld32_le(data + k * 4);
+                uint32_t op  = ins & 0xFFu;
+                uint32_t a   = (ins >> 8) & 0xFFu;
+                uint32_t b   = (ins >> 16) & 0xFFu;
+                uint32_t c   = (ins >> 24) & 0xFFu;
+                int32_t sbx  = (int32_t)((ins >> 16) & 0xFFFFu);
+                if (sbx >= 32768) sbx -= 65536;
+                if (op == 0x03u || op == 0x14u || op == 0x30u || op == 0x31u) {
+                    fprintf(out, "    code_%d[%u] = 0x%08xu; // %02u: %s r%u, %d\n", code_blk, k, ins, k, w2s_op_name(op), a, sbx);
+                } else {
+                    fprintf(out, "    code_%d[%u] = 0x%08xu; // %02u: %s r%u, r%u, r%u\n", code_blk, k, ins, k, w2s_op_name(op), a, b, c);
+                }
+            }
+            fprintf(out, "    wsod_emit_code_node(&ast, code_%d, %u);\n\n", code_blk, ni);
+            code_blk++;
+        } else {
+            fprintf(out, "    wsod_emit_node(&ast, %s, %u, 0x%02xu, \"", w2s_node_const(kind), parent, style);
+            w2s_fprint_escaped(out, data, tlen);
+            fputs("\");\n", out);
+        }
+        off += 13 + (int64_t)tlen;
+    }
+
+    fprintf(out, "    uint8_t key[64]; uint8_t nonce[12];\n");
+    fprintf(out, "    if (!rng_bytes(key, 64) || !rng_bytes(nonce, 12)) ");
+    fputc(123, out); fputs(" free(ast.data); return 1; ", out); fputc(125, out); fputc('\n', out);
+    fprintf(out, "    wsod_pack(\"./rebuilt.wsod\", WSOD_CIPHER_AES256_DEFAULT, 0x%02xu, &ast, key, nonce);\n", caps);
+    fputs("    free(ast.data);\n", out);
+    fputs("    printf(\"rebuilt ./rebuilt.wsod (AES-256-GCM)\\n\");\n", out);
+    fputs("    return 0;\n", out);
+    fputc(125, out); fputc('\n', out);
+
+    free(payload.data);
+    if (close_out) { fclose(out); printf("decompiled %s -> %s\n", in_wsod, out_sdp); }
+    return 0;
+}

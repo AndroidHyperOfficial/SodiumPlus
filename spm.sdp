@@ -1,0 +1,226 @@
+// SPM - SodiumPlus Package Manager (spm.sdp)
+// Uses safe fork/execvp (no shell interpolation), spm.toml manifest, spm.lock pinning, spm_modules/ layout.
+
+import sdp_std;
+#include <sys/wait.h>
+
+static bool spm_valid_name(const char* s) {
+    if (!s || !s[0]) return false;
+    for (int i = 0; s[i]; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool spm_valid_url(const char* s) {
+    if (!s || !s[0]) return false;
+    for (int i = 0; s[i]; i++) {
+        char c = s[i];
+        if (c == ';' || c == '|' || c == '&' || c == '$' || c == '`' || c == '"' || c == '\'' || c == '\n' || c == '\r' || c == ' ') return false;
+    }
+    return true;
+}
+
+static int spm_exec_wait(char* const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) { execvp(argv[0], argv); _exit(127); }
+    int st = 0; waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+static void spm_read_head(const char* pkg_dir, char* out, size_t n) {
+    out[0] = '\0';
+    int pfd[2]; if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]); dup2(pfd[1], STDOUT_FILENO); close(pfd[1]);
+        char* av[6] = { "git", "-C", (char*)pkg_dir, "rev-parse", "HEAD", NULL };
+        execvp("git", av); _exit(1);
+    }
+    close(pfd[1]);
+    ssize_t r = read(pfd[0], out, n - 1);
+    close(pfd[0]);
+    if (r > 0) { out[r] = '\0'; out[strcspn(out, "\r\n")] = '\0'; }
+    int st = 0; if (pid > 0) waitpid(pid, &st, 0);
+}
+
+static void spm_lock_record(const char* name, const char* url, const char* sha) {
+    FILE* f = fopen("spm.lock", "a");
+    if (!f) return;
+    fprintf(f, "%s %s %s\n", name, sha[0] ? sha : "local", url);
+    fclose(f);
+}
+
+static int spm_cmd_init(const char* name) {
+    if (!spm_valid_name(name)) { fprintf(stderr, "spm: invalid package name '%s'\n", name); return 1; }
+    mkdir(name, 0755);
+    char d[512];
+    snprintf(d, sizeof(d), "%s/src", name); mkdir(d, 0755);
+    snprintf(d, sizeof(d), "%s/spm_modules", name); mkdir(d, 0755);
+
+    snprintf(d, sizeof(d), "%s/spm.toml", name);
+    FILE* t = fopen(d, "w");
+    if (t) {
+        fprintf(t, "[package]\nname = \"%s\"\nversion = \"0.1.0\"\nentry = \"src/main.sdp\"\n\n[dependencies]\n", name);
+        fclose(t);
+    }
+    snprintf(d, sizeof(d), "%s/spm.lock", name);
+    FILE* lk = fopen(d, "w"); if (lk) { fprintf(lk, "# spm.lock (pinned commits)\n"); fclose(lk); }
+    snprintf(d, sizeof(d), "%s/src/main.sdp", name);
+    FILE* m = fopen(d, "w");
+    if (m) { fprintf(m, "say \"Hello from %s!\";\n", name); fclose(m); }
+    printf("spm: initialized %s/ (spm.toml, spm.lock, spm_modules/, src/main.sdp)\n", name);
+    return 0;
+}
+
+static int spm_cmd_add(const char* name, const char* url) {
+    if (!spm_valid_name(name) || !spm_valid_url(url)) {
+        fprintf(stderr, "spm: invalid package name or URL\n"); return 1;
+    }
+    mkdir("spm_modules", 0755);
+    char dest[512]; snprintf(dest, sizeof(dest), "spm_modules/%s", name);
+    if (!file_exists(dest)) {
+        char* av[7] = { "git", "clone", "--depth", "1", (char*)url, dest, NULL };
+        if (spm_exec_wait(av) != 0) { fprintf(stderr, "spm: git clone failed for %s\n", url); return 1; }
+    }
+    if (!file_exists("spm.toml")) {
+        FILE* nt = fopen("spm.toml", "w");
+        if (nt) { fprintf(nt, "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.sdp\"\n\n[dependencies]\n"); fclose(nt); }
+    }
+    FILE* tf = fopen("spm.toml", "a");
+    if (tf) { fprintf(tf, "%s = \"%s\"\n", name, url); fclose(tf); }
+    char sha[64]; spm_read_head(dest, sha, sizeof(sha));
+    spm_lock_record(name, url, sha);
+    printf("spm: added %s (%s)\n", name, sha[0] ? sha : "ok");
+    return 0;
+}
+
+static int spm_cmd_install(void) {
+    FILE* f = fopen("spm.toml", "r");
+    if (!f) { fprintf(stderr, "spm: no spm.toml found\n"); return 1; }
+    mkdir("spm_modules", 0755);
+    char line[512]; int in_deps = 0; int installed = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "[dependencies]") == 0) { in_deps = 1; continue; }
+        if (line[0] == '[') { in_deps = 0; continue; }
+        if (!in_deps || line[0] == '\0' || line[0] == '#') continue;
+        char* eq = strchr(line, '='); if (!eq) continue;
+        *eq = '\0';
+        char name[128]; char url[384];
+        char* ns = line; while (*ns == ' ' || *ns == '\t') ns++;
+        size_t nl = strlen(ns); while (nl > 0 && (ns[nl-1] == ' ' || ns[nl-1] == '\t')) nl--;
+        if (nl >= sizeof(name)) nl = sizeof(name) - 1;
+        memcpy(name, ns, nl); name[nl] = '\0';
+        char* u = eq + 1; while (*u == ' ' || *u == '\t' || *u == '"') u++;
+        size_t ul = strlen(u); while (ul > 0 && (u[ul-1] == ' ' || u[ul-1] == '\t' || u[ul-1] == '"')) ul--;
+        if (ul >= sizeof(url)) ul = sizeof(url) - 1;
+        memcpy(url, u, ul); url[ul] = '\0';
+        if (!spm_valid_name(name) || !spm_valid_url(url)) continue;
+        char dest[512]; snprintf(dest, sizeof(dest), "spm_modules/%s", name);
+        if (!file_exists(dest)) {
+            char* av[7] = { "git", "clone", "--depth", "1", url, dest, NULL };
+            if (spm_exec_wait(av) == 0) {
+                char sha[64]; spm_read_head(dest, sha, sizeof(sha));
+                spm_lock_record(name, url, sha);
+                installed++;
+            }
+        }
+    }
+    fclose(f);
+    printf("spm: install complete (%d new package(s))\n", installed);
+    return 0;
+}
+
+static int spm_cmd_remove(const char* name) {
+    if (!spm_valid_name(name)) { fprintf(stderr, "spm: invalid name\n"); return 1; }
+    char dest[512]; snprintf(dest, sizeof(dest), "spm_modules/%s", name);
+    char* av[4] = { "rm", "-rf", dest, NULL };
+    spm_exec_wait(av);
+    if (file_exists("spm.toml")) {
+        FILE* f = fopen("spm.toml", "r");
+        FILE* out = fopen(".spm.toml.tmp", "w");
+        if (f && out) {
+            char line[512]; size_t nl = strlen(name);
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, name, nl) == 0 && (line[nl] == ' ' || line[nl] == '=')) continue;
+                fputs(line, out);
+            }
+            fclose(f); fclose(out);
+            rename(".spm.toml.tmp", "spm.toml");
+        }
+    }
+    printf("spm: removed %s\n", name);
+    return 0;
+}
+
+static int spm_cmd_list(void) {
+    DIR* d = opendir("spm_modules");
+    if (!d) { printf("spm: no packages installed (spm_modules/ missing)\n"); return 0; }
+    struct dirent* e; int cnt = 0;
+    printf("Installed SPM packages:\n");
+    while ((e = readdir(d)) != 0) {
+        if (e->d_name[0] == '.') continue;
+        char dirp[512]; char sha[64];
+        snprintf(dirp, sizeof(dirp), "spm_modules/%s", e->d_name);
+        spm_read_head(dirp, sha, sizeof(sha));
+        printf("  - %s (%s)\n", e->d_name, sha[0] ? sha : "local");
+        cnt++;
+    }
+    closedir(d);
+    if (cnt == 0) printf("  (none)\n");
+    return 0;
+}
+
+static int spm_cmd_update(void) {
+    DIR* d = opendir("spm_modules");
+    if (!d) { printf("spm: nothing to update\n"); return 0; }
+    struct dirent* e; int cnt = 0;
+    while ((e = readdir(d)) != 0) {
+        if (e->d_name[0] == '.') continue;
+        char dirp[512]; snprintf(dirp, sizeof(dirp), "spm_modules/%s", e->d_name);
+        char* av[6] = { "git", "-C", dirp, "pull", "--ff-only", NULL };
+        if (spm_exec_wait(av) == 0) cnt++;
+    }
+    closedir(d);
+    printf("spm: updated %d package(s)\n", cnt);
+    return 0;
+}
+
+static int spm_cmd_search(const char* q) {
+    FILE* f = fopen("spm_registry.txt", "r");
+    if (!f) { printf("spm: no local spm_registry.txt index found (add packages via: spm add <name> <git-url>)\n"); return 0; }
+    char line[512]; int hits = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!q || !q[0] || strstr(line, q)) { fputs(line, stdout); hits++; }
+    }
+    fclose(f);
+    if (hits == 0) printf("spm: no matches for '%s'\n", q ? q : "");
+    return 0;
+}
+
+fn spm_cli(argc: int, argv: char**) -> int {
+    if (argc < 2 || strcmp(argv[1], "help") == 0) {
+        printf("SPM - SodiumPlus Package Manager\n");
+        printf("  sodiumplus spm init <name>\n");
+        printf("  sodiumplus spm add <name> <git-url>\n");
+        printf("  sodiumplus spm install\n");
+        printf("  sodiumplus spm remove <name>\n");
+        printf("  sodiumplus spm list\n");
+        printf("  sodiumplus spm update\n");
+        printf("  sodiumplus spm search <query>\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "init") == 0)    return spm_cmd_init(argc >= 3 ? argv[2] : "my_app");
+    if (strcmp(argv[1], "add") == 0 && argc >= 4) return spm_cmd_add(argv[2], argv[3]);
+    if (strcmp(argv[1], "install") == 0) return spm_cmd_install();
+    if (strcmp(argv[1], "remove") == 0 && argc >= 3) return spm_cmd_remove(argv[2]);
+    if (strcmp(argv[1], "list") == 0)    return spm_cmd_list();
+    if (strcmp(argv[1], "update") == 0)  return spm_cmd_update();
+    if (strcmp(argv[1], "search") == 0)  return spm_cmd_search(argc >= 3 ? argv[2] : "");
+    fprintf(stderr, "spm: unknown command '%s' (try: sodiumplus spm help)\n", argv[1]);
+    return 1;
+}

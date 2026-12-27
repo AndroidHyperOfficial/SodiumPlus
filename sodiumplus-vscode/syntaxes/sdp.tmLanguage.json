@@ -1,0 +1,9 @@
+{
+  "scopeName": "source.sdp",
+  "patterns": [
+    { "name": "comment.line.double-slash.sdp", "match": "//.*$" },
+    { "name": "string.quoted.double.sdp", "match": "\"([^\\\"]|\\.)*\"" },
+    { "name": "keyword.control.sdp", "match": "\\b(fn|let|mut|if|else|while|for|in|return|struct|impl|enum|import|say|defer|match|true|false)\\b" },
+    { "name": "constant.numeric.sdp", "match": "\\b(0x[0-9a-fA-F]+|[0-9]+)\\b" }
+  ]
+}
