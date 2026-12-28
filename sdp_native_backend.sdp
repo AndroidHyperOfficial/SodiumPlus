@@ -1225,6 +1225,13 @@ static void nat_append_file(const char* path, const char* base_dir) {
                 if (tf) { fclose(tf); nat_append_file(mp1, base_dir); p += llen; continue; }
                 tf = fopen(mp2, "rb");
                 if (tf) { fclose(tf); nat_append_file(mp2, "."); p += llen; continue; }
+                const char* hm = getenv("HOME");
+                if (hm && hm[0]) {
+                    char mp3[512];
+                    snprintf(mp3, sizeof(mp3), "%s/sodiumplus-compiler/%s.sdp", hm, mod);
+                    tf = fopen(mp3, "rb");
+                    if (tf) { fclose(tf); char hd[512]; snprintf(hd, sizeof(hd), "%s/sodiumplus-compiler", hm); nat_append_file(mp3, hd); p += llen; continue; }
+                }
             }
         }
         nat_imp_push(p, llen);
