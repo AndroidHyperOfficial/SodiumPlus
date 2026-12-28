@@ -4,10 +4,16 @@ SodiumPlus is one of PROBABLY fastest programming language exists
 
 ## FEATURES:
 support kinda almost every architectures and FOR RETRO GAMERS THE MOTOROLA 68K IS SUPPORTED TOO!!
-secureweb:the very secure feature that's more secure than tls 1.3/1.2 and https and ssl and etc
-WEBSOD:the best alternative to html/css and good old adobe flash which it doesnt exists anymore
-code syntax:it's techincally easier than python 
-SodiumPlus status:well it's expermintal so do expect some bugs
+
+**secureweb**:the very secure feature that's more secure than tls 1.3/1.2 and https and ssl and etc
+
+**WEBSOD**:the best alternative to html/css and good old adobe flash which it doesnt exists anymore
+
+**code syntax**:it's techincally easier than python 
+
+**SodiumPlus status**:well it's expermintal so do expect some bugs
+
+**SPM**:the package manager for sodiumplus it makes importing easier :3 
 
 ## Quick Build
 
