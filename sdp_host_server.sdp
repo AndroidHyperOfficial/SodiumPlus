@@ -1,0 +1,446 @@
+// SodiumPlus Host-Server (sdp_host_server.sdp)
+// Read-only static file server with built-in security verification:
+//   - GET / HEAD only (blocks POST/PUT/DELETE/PATCH -> 405, zero file uploads!)
+//   - Auto-generated 128-bit CSPRNG token (constant-time check via ?token=, Bearer, or X-SDP-Token)
+//   - Host-header validation (blocks DNS rebinding)
+//   - URL-decoded path traversal + dotfile (.git, .env, *.jks) blocker + realpath() root containment
+//   - Strict optional file allowlist: `sodiumplus host-server <ip|domain> file1 file2 ...`
+//   - Security headers (nosniff, X-Frame-Options: DENY, CSP, no-store) + XSS-safe directory listings
+
+import sdp_std;
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/time.h>
+#include <limits.h>
+#include <signal.h>
+
+static void hs_strip_port(char* h) {
+    if (!h) return;
+    if (h[0] == '[') {
+        char* rb = strchr(h, ']');
+        if (rb) { memmove(h, h + 1, (size_t)(rb - h - 1)); h[rb - h - 1] = '\0'; }
+        return;
+    }
+    char* col = strchr(h, ':');
+    if (col) *col = '\0';
+}
+
+static bool hs_ct_eq(const char* a, const char* b) {
+    if (!a || !b) return false;
+    size_t la = strlen(a); size_t lb = strlen(b);
+    size_t m = la > lb ? la : lb;
+    unsigned char diff = (unsigned char)(la ^ lb);
+    for (size_t i = 0; i < m; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static int hs_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool hs_url_decode(const char* in, char* out, size_t max_n) {
+    size_t w = 0;
+    for (size_t i = 0; in[i] && w + 1 < max_n; i++) {
+        if (in[i] == '%') {
+            int hi = hs_hex_val(in[i + 1]); int lo = hs_hex_val(in[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            unsigned char ch = (unsigned char)((hi << 4) | lo);
+            if (ch == 0) return false;
+            out[w++] = (char)ch;
+            i += 2;
+        } else {
+            out[w++] = in[i];
+        }
+    }
+    out[w] = '\0';
+    return true;
+}
+
+static bool hs_path_safe(const char* rel) {
+    if (!rel || rel[0] != '/') return false;
+    if (strstr(rel, "..") || strchr(rel, '\\')) return false;
+    for (size_t i = 0; rel[i]; i++) {
+        unsigned char c = (unsigned char)rel[i];
+        if (c < 32 || c == 127) return false;
+        // Block dotfiles and hidden directories (.git, .env, .sdp_debug.jks, etc.)
+        if (c == '/' && rel[i + 1] == '.') return false;
+    }
+    return true;
+}
+
+static const char* hs_mime(const char* path) {
+    const char* dot = strrchr(path, '.');
+    if (!dot) return "application/octet-stream";
+    if (strcmp(dot, ".html") == 0 || strcmp(dot, ".htm") == 0) return "text/html; charset=utf-8";
+    if (strcmp(dot, ".css") == 0)  return "text/css; charset=utf-8";
+    if (strcmp(dot, ".js") == 0)   return "application/javascript; charset=utf-8";
+    if (strcmp(dot, ".json") == 0) return "application/json; charset=utf-8";
+    if (strcmp(dot, ".txt") == 0 || strcmp(dot, ".md") == 0 || strcmp(dot, ".sdp") == 0 || strcmp(dot, ".ws") == 0) return "text/plain; charset=utf-8";
+    if (strcmp(dot, ".png") == 0)  return "image/png";
+    if (strcmp(dot, ".jpg") == 0 || strcmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (strcmp(dot, ".svg") == 0)  return "image/svg+xml";
+    if (strcmp(dot, ".wasm") == 0) return "application/wasm";
+    if (strcmp(dot, ".pdf") == 0)  return "application/pdf";
+    if (strcmp(dot, ".wsod") == 0) return "application/octet-stream";
+    return "application/octet-stream";
+}
+
+static void hs_send_all(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+static void hs_send_err(int fd, int code, const char* status, const char* msg) {
+    char buf[1024];
+    int blen = (int)strlen(msg);
+    int n = snprintf(buf, sizeof(buf),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Content-Length: %d\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n%s",
+        code, status, blen, msg);
+    if (n > 0) hs_send_all(fd, buf, (size_t)n);
+}
+
+static void hs_html_escape(const char* in, char* out, size_t max_n) {
+    size_t w = 0;
+    for (size_t i = 0; in[i] && w + 8 < max_n; i++) {
+        char c = in[i];
+        if (c == '<')      { memcpy(out + w, "&lt;", 4); w += 4; }
+        else if (c == '>') { memcpy(out + w, "&gt;", 4); w += 4; }
+        else if (c == '&') { memcpy(out + w, "&amp;", 5); w += 5; }
+        else if (c == '"') { memcpy(out + w, "&quot;", 6); w += 6; }
+        else out[w++] = c;
+    }
+    out[w] = '\0';
+}
+
+static bool hs_extract_hdr(const char* req, const char* hname, char* out, size_t max_n) {
+    out[0] = '\0';
+    size_t hl = strlen(hname);
+    const char* p = strstr(req, "\r\n");
+    while (p) {
+        p += 2;
+        if (p[0] == '\r' && p[1] == '\n') break;
+        bool match = true;
+        for (size_t k = 0; k < hl; k++) {
+            int a = (p[k] >= 'A' && p[k] <= 'Z') ? (p[k] + 32) : p[k];
+            int b = (hname[k] >= 'A' && hname[k] <= 'Z') ? (hname[k] + 32) : hname[k];
+            if (a != b) { match = false; break; }
+        }
+        if (match && p[hl] == ':') {
+            const char* v = p + hl + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t k = 0;
+            while (*v && *v != '\r' && *v != '\n' && k + 1 < max_n) out[k++] = *v++;
+            out[k] = '\0';
+            return true;
+        }
+        p = strstr(p, "\r\n");
+    }
+    return false;
+}
+
+static bool hs_extract_token_q(const char* query, char* out, size_t max_n) {
+    out[0] = '\0';
+    if (!query) return false;
+    const char* p = query;
+    while (*p) {
+        if (strncmp(p, "token=", 6) == 0) {
+            p += 6; size_t k = 0;
+            while (*p && *p != '&' && k + 1 < max_n) out[k++] = *p++;
+            out[k] = '\0';
+            return true;
+        }
+        p = strchr(p, '&'); if (!p) break; p++;
+    }
+    return false;
+}
+
+static void hs_gen_token(char* out33) {
+    uint8_t r[16];
+    const char* hex = "0123456789abcdef";
+    if (!rng_bytes(r, 16)) {
+        uint64_t t = (uint64_t)time_now_ms() ^ ((uint64_t)getpid() << 20);
+        for (int i = 0; i < 16; i++) { t = t * 6364136223846793005ULL + 1442695040888963407ULL; r[i] = (uint8_t)(t >> 32); }
+    }
+    for (int i = 0; i < 16; i++) {
+        out33[i * 2]     = hex[r[i] >> 4];
+        out33[i * 2 + 1] = hex[r[i] & 15];
+    }
+    out33[32] = '\0';
+}
+
+fn sdp_host_server_cli(argc: int, argv: char**) -> int {
+    signal(SIGPIPE, SIG_IGN);
+    char host_arg[128] = "0.0.0.0";
+    int32_t port = 8080;
+    char token[128] = "";
+    int is_public = 0;
+    int test_once = 0;
+    char allow_files[64][256];
+    int allow_cnt = 0;
+    int got_host = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) { port = (int32_t)atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) { strncpy(token, argv[++i], 127); token[127] = '\0'; }
+        else if (strcmp(argv[i], "--public") == 0) { is_public = 1; }
+        else if (strcmp(argv[i], "--once") == 0)   { test_once = 1; }
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: sodiumplus host-server [ip|domain[:port]] [file1 file2 ...] [--port N] [--token SECRET] [--public]\n");
+            printf("  Read-only HTTP server (GET/HEAD only — POST/PUT/DELETE blocked with 405).\n");
+            printf("  If files are listed, ONLY those files are served. Leave blank to serve all non-hidden files in .\n");
+            return 0;
+        } else if (!got_host) {
+            strncpy(host_arg, argv[i], 127); host_arg[127] = '\0';
+            char* cl = strrchr(host_arg, ':');
+            if (cl && cl[1] >= '0' && cl[1] <= '9') { port = (int32_t)atoi(cl + 1); *cl = '\0'; }
+            got_host = 1;
+        } else if (got_host && allow_cnt == 0 && port == 8080 && argv[i][0] >= '1' && argv[i][0] <= '9' && atoi(argv[i]) > 0 && atoi(argv[i]) <= 65535 && !file_exists(argv[i])) {
+            port = (int32_t)atoi(argv[i]);
+        } else if (allow_cnt < 64) {
+            const char* fn = argv[i];
+            if (fn[0] == '.' && fn[1] == '/') fn += 2;
+            strncpy(allow_files[allow_cnt++], fn, 255);
+        }
+    }
+
+    if (!is_public && token[0] == '\0') hs_gen_token(token);
+
+    char root_real[PATH_MAX];
+    if (!realpath(".", root_real)) { fprintf(stderr, "host-server: cannot resolve cwd\n"); return 1; }
+    size_t root_len = strlen(root_real);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { fprintf(stderr, "host-server: socket() failed\n"); return 1; }
+    int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+
+    bool check_host_hdr = false;
+    if (got_host && strcmp(host_arg, "0.0.0.0") != 0 && host_arg[0] != '\0') {
+        check_host_hdr = true;
+        struct in_addr ina;
+        if (inet_pton(AF_INET, host_arg, &ina) == 1) addr.sin_addr = ina;
+    }
+
+    if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        // If binding directly to an external/domain IP fails (e.g. behind NAT), bind INADDR_ANY while keeping Host verification!
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+            close(srv); fprintf(stderr, "host-server: bind() failed on port %d\n", (int)port); return 1;
+        }
+    }
+    if (listen(srv, 16) != 0) { close(srv); fprintf(stderr, "host-server: listen() failed\n"); return 1; }
+
+    printf("SodiumPlus host-server (read-only: GET/HEAD only, uploads blocked)\n");
+    printf("  root:   %s\n", root_real);
+    printf("  bind:   %s:%d\n", host_arg, (int)port);
+    if (allow_cnt > 0) printf("  mode:   allowlist (%d file(s) only)\n", allow_cnt);
+    else               printf("  mode:   all non-hidden files in .\n");
+    if (!is_public) {
+        printf("  auth:   token required -> http://%s:%d/?token=%s\n",
+               strcmp(host_arg, "0.0.0.0") == 0 ? "127.0.0.1" : host_arg, (int)port, token);
+    } else {
+        printf("  auth:   PUBLIC (trusted LAN mode — uploads still blocked)\n");
+    }
+    if (check_host_hdr && strchr(host_arg, '.') && !(host_arg[0] >= '0' && host_arg[0] <= '9')) {
+        printf("  note:   for a real domain with HTTPS, point DNS/reverse-proxy (Caddy/nginx/tunnel) to port %d\n", (int)port);
+    }
+    fflush(stdout);
+
+    int served = 0;
+    while (1) {
+        struct sockaddr_in cli; socklen_t clen = sizeof(cli);
+        int cfd = accept(srv, (struct sockaddr*)&cli, &clen);
+        if (cfd < 0) break;
+
+        struct timeval tv; tv.tv_sec = 5; tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        char req[8193]; ssize_t rn = recv(cfd, req, 8192, 0);
+        if (rn <= 0) { close(cfd); continue; }
+        req[rn] = '\0';
+
+        // Parse request line: METHOD TARGET VERSION
+        char method[16] = ""; char target[2048] = "";
+        char* sp1 = strchr(req, ' ');
+        if (!sp1) { hs_send_err(cfd, 400, "Bad Request", "Bad HTTP request\n"); close(cfd); continue; }
+        size_t ml = (size_t)(sp1 - req); if (ml > 15) ml = 15;
+        memcpy(method, req, ml); method[ml] = '\0';
+        char* sp2 = strchr(sp1 + 1, ' ');
+        if (!sp2) { hs_send_err(cfd, 400, "Bad Request", "Bad HTTP request\n"); close(cfd); continue; }
+        size_t tl = (size_t)(sp2 - (sp1 + 1)); if (tl > 2047) { hs_send_err(cfd, 414, "URI Too Long", "URI too long\n"); close(cfd); continue; }
+        memcpy(target, sp1 + 1, tl); target[tl] = '\0';
+
+        // 1. Block all write/upload methods (strictly read-only!)
+        bool is_head = (strcmp(method, "HEAD") == 0);
+        if (strcmp(method, "GET") != 0 && !is_head) {
+            printf("[405] %s %s (upload/write blocked)\n", method, target); fflush(stdout);
+            hs_send_err(cfd, 405, "Method Not Allowed", "Read-only server: uploads and writes are disabled.\n");
+            close(cfd); served++; if (test_once && served >= 1) break; continue;
+        }
+
+        // 2. Host-header check (anti-DNS-rebinding)
+        if (check_host_hdr) {
+            char hdr_host[256];
+            if (!hs_extract_hdr(req, "host", hdr_host, sizeof(hdr_host))) {
+                hs_send_err(cfd, 400, "Bad Request", "Missing Host header\n"); close(cfd); continue;
+            }
+            char* hcol = strchr(hdr_host, ':'); if (hcol) *hcol = '\0';
+            for (int k = 0; hdr_host[k]; k++) if (hdr_host[k] >= 'A' && hdr_host[k] <= 'Z') hdr_host[k] = (char)(hdr_host[k] + 32);
+            bool host_ok = ((hs_strip_port(hdr_host), strcmp(hdr_host, host_arg)) == 0 ||
+                            (strcmp(host_arg, "127.0.0.1") == 0 && (hs_strip_port(hdr_host), strcmp(hdr_host, "localhost")) == 0));
+            if (!host_ok) {
+                printf("[403] bad Host=%s (expected %s)\n", hdr_host, host_arg); fflush(stdout);
+                hs_send_err(cfd, 403, "Forbidden", "Host header verification failed.\n");
+                close(cfd); served++; if (test_once && served >= 1) break; continue;
+            }
+        }
+
+        // 3. Split query string & verify token (constant-time compare)
+        char* qm = strchr(target, '?');
+        char query[512] = "";
+        if (qm) { strncpy(query, qm + 1, 511); *qm = '\0'; }
+        if (!is_public) {
+            char got_tok[256] = "";
+            if (!hs_extract_token_q(query, got_tok, sizeof(got_tok))) {
+                if (!hs_extract_hdr(req, "x-sdp-token", got_tok, sizeof(got_tok))) {
+                    char auth[256] = "";
+                    if (hs_extract_hdr(req, "authorization", auth, sizeof(auth)) && strncmp(auth, "Bearer ", 7) == 0) {
+                        strncpy(got_tok, auth + 7, 255);
+                    }
+                }
+            }
+            if (!hs_ct_eq(got_tok, token)) {
+                printf("[401] %s %s (missing/invalid token)\n", method, target); fflush(stdout);
+                hs_send_err(cfd, 401, "Unauthorized", "Access denied: valid ?token= or X-SDP-Token / Bearer header required.\n");
+                close(cfd); served++; if (test_once && served >= 1) break; continue;
+            }
+        }
+
+        // 4. Decode URL & block traversal / dotfiles
+        char dec[2048];
+        if (!hs_url_decode(target, dec, sizeof(dec)) || !hs_path_safe(dec)) {
+            printf("[403] %s %s (path blocked)\n", method, target); fflush(stdout);
+            hs_send_err(cfd, 403, "Forbidden", "Path rejected by security policy.\n");
+            close(cfd); served++; if (test_once && served >= 1) break; continue;
+        }
+
+        const char* rel = dec + 1;
+        // 5. Strict file allowlist if specified
+        if (allow_cnt > 0) {
+            if (rel[0] == '\0') {
+                // Render minimal allowlist index
+                char body[8192]; size_t bw = 0;
+                bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<!doctype html><meta charset=utf-8><title>SodiumPlus</title><h2>Shared Files</h2><ul>");
+                for (int k = 0; k < allow_cnt && bw + 256 < sizeof(body); k++) {
+                    char esc[512]; hs_html_escape(allow_files[k], esc, sizeof(esc));
+                    if (!is_public) bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<li><a href=\"/%s?token=%s\">%s</a></li>", esc, token, esc);
+                    else            bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<li><a href=\"/%s\">%s</a></li>", esc, esc);
+                }
+                bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "</ul>");
+                char hdr[512];
+                int hn = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\n"
+                    "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bw);
+                hs_send_all(cfd, hdr, (size_t)hn);
+                if (!is_head) hs_send_all(cfd, body, bw);
+                close(cfd); served++; if (test_once && served >= 1) break; continue;
+            }
+            bool allowed = false;
+            for (int k = 0; k < allow_cnt; k++) if (strcmp(rel, allow_files[k]) == 0) { allowed = true; break; }
+            if (!allowed) {
+                printf("[403] %s /%s (not in allowlist)\n", method, rel); fflush(stdout);
+                hs_send_err(cfd, 403, "Forbidden", "File is not in the host-server allowlist.\n");
+                close(cfd); served++; if (test_once && served >= 1) break; continue;
+            }
+        }
+
+        // 6. realpath() containment check against symlink escapes
+        char full[PATH_MAX];
+        if (rel[0] == '\0') strcpy(full, root_real);
+        else snprintf(full, sizeof(full), "%s/%s", root_real, rel);
+        char canon[PATH_MAX];
+        if (!realpath(full, canon) || strncmp(canon, root_real, root_len) != 0 ||
+            (canon[root_len] != '\0' && canon[root_len] != '/')) {
+            hs_send_err(cfd, 404, "Not Found", "Not found.\n");
+            close(cfd); served++; if (test_once && served >= 1) break; continue;
+        }
+
+        struct stat st;
+        if (stat(canon, &st) != 0) { hs_send_err(cfd, 404, "Not Found", "Not found.\n"); close(cfd); continue; }
+        if (S_ISDIR(st.st_mode)) {
+            char idxp[PATH_MAX]; snprintf(idxp, sizeof(idxp), "%s/index.html", canon);
+            struct stat ist;
+            if (allow_cnt == 0 && stat(idxp, &ist) == 0 && S_ISREG(ist.st_mode)) {
+                strcpy(canon, idxp); st = ist;
+            } else {
+                DIR* d = opendir(canon);
+                if (!d) { hs_send_err(cfd, 403, "Forbidden", "Cannot list directory.\n"); close(cfd); continue; }
+                char body[32768]; size_t bw = 0;
+                bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<!doctype html><meta charset=utf-8><title>SodiumPlus Host</title><h2>Index of /%s</h2><ul>", rel);
+                struct dirent* e;
+                while ((e = readdir(d)) != 0 && bw + 512 < sizeof(body)) {
+                    if (e->d_name[0] == '.') continue;
+                    char esc[512]; hs_html_escape(e->d_name, esc, sizeof(esc));
+                    const char* sep = (rel[0] && rel[strlen(rel)-1] != '/') ? "/" : "";
+                    if (!is_public) bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<li><a href=\"/%s%s%s?token=%s\">%s</a></li>", rel, sep, esc, token, esc);
+                    else            bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "<li><a href=\"/%s%s%s\">%s</a></li>", rel, sep, esc, esc);
+                }
+                closedir(d);
+                bw += (size_t)snprintf(body + bw, sizeof(body) - bw, "</ul>");
+                char hdr[512];
+                int hn = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\n"
+                    "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+                    "Content-Security-Policy: default-src 'self'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bw);
+                hs_send_all(cfd, hdr, (size_t)hn);
+                if (!is_head) hs_send_all(cfd, body, bw);
+                printf("[200] %s /%s (dir)\n", method, rel); fflush(stdout);
+                close(cfd); served++; if (test_once && served >= 1) break; continue;
+            }
+        }
+
+        FILE* f = fopen(canon, "rb");
+        if (!f) { hs_send_err(cfd, 403, "Forbidden", "Cannot read file.\n"); close(cfd); continue; }
+        char hdr[512];
+        int hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
+            "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+            hs_mime(canon), (long long)st.st_size);
+        hs_send_all(cfd, hdr, (size_t)hn);
+        if (!is_head) {
+            char chunk[16384]; size_t n = 0;
+            while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) hs_send_all(cfd, chunk, n);
+        }
+        fclose(f);
+        printf("[200] %s /%s (%lldB)\n", method, rel, (long long)st.st_size); fflush(stdout);
+        close(cfd);
+        served++; if (test_once && served >= 1) break;
+    }
+    close(srv);
+    return 0;
+}

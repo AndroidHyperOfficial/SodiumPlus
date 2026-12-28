@@ -264,3 +264,33 @@ fn p64_emit_soa_add(b: ByteBuf*, rd: int64_t, rs: int64_t, rc: int64_t) {
 fn p64_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
     p64_emit_affine8(b, rx, ri, lim, a1_i, c1_i);
 }
+
+fn p64_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
+    // True O(log N) binary affine squaring mod 2^64 (r4=n, r5=ma, r6=mc, r7=ra, r8=rc, r9=tmp)
+    p64_imm64(b, 5, lim);
+    ByteBuf_u32_le(b, (int64_t)(0x7C000050u | (4u << 21) | ((uint32_t)ri << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t ska = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u);
+    p64_imm64(b, 5, a1_i); p64_imm64(b, 6, c1_i); p64_imm64(b, 7, 1); p64_imm64(b, 8, 0);
+    int64_t lp = b->len;
+    ByteBuf_u32_le(b, (int64_t)0x70800001u); // andi. r0, r4, 1
+    int64_t skm = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
+    ByteBuf_u32_le(b, (int64_t)0x7D0829D2u); // mulld r8, r8, r5
+    ByteBuf_u32_le(b, (int64_t)0x7D083214u); // add r8, r8, r6
+    ByteBuf_u32_le(b, (int64_t)0x7CE729D2u); // mulld r7, r7, r5
+    ByteBuf_patch_u32_le(b, skm, (int64_t)(0x41820000u | ((uint32_t)(b->len - skm) & 0xFFFCu)));
+    ByteBuf_u32_le(b, (int64_t)0x7884F802u); // srdi r4, r4, 1
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t skd = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
+    p64_mr(b, 9, 6);
+    ByteBuf_u32_le(b, (int64_t)0x7CC629D2u); // mulld r6, r6, r5
+    ByteBuf_u32_le(b, (int64_t)0x7CC64A14u); // add r6, r6, r9
+    ByteBuf_u32_le(b, (int64_t)0x7CA529D2u); // mulld r5, r5, r5
+    ByteBuf_u32_le(b, (int64_t)(0x48000000u | ((uint32_t)(lp - b->len) & 0x03FFFFFCu)));
+    ByteBuf_patch_u32_le(b, skd, (int64_t)(0x41820000u | ((uint32_t)(b->len - skd) & 0xFFFCu)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C0001D2u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (7u << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (8u << 11)));
+    p64_imm64(b, ri, lim);
+    ByteBuf_patch_u32_le(b, ska, (int64_t)(0x40810000u | ((uint32_t)(b->len - ska) & 0xFFFCu)));
+}
+fn p64_emit_gf2_step(b: ByteBuf*, r: int64_t, k1: int64_t, k2: int64_t, k3: int64_t) { p64_emit_xor_shl(b, r, k1); p64_emit_xor_asr(b, r, k2); p64_emit_xor_shl(b, r, k3); }

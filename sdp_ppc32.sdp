@@ -443,3 +443,21 @@ fn q_emit_soa_add(ctx: int, rd: int, rs: int, rc: int) {
 fn q_emit_affine_log(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
     q_emit_affine8(ctx, r_x, r_i, lim, a1, c1);
 }
+
+fn q_emit_affine_true_log(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
+    // True O(log N) binary affine squaring mod 2^32 using caller-saved r3..r8
+    q_imm32(ctx, 11, lim); q_sub(ctx, 12, 11, r_i); q_cmpwi(ctx, 12, 0);
+    let ska = q_bc(ctx, 3, 0);
+    q_mr(ctx, 4, 12); q_imm32(ctx, 5, a1); q_imm32(ctx, 6, c1); q_li(ctx, 7, 1); q_li(ctx, 8, 0);
+    let lp = ctx[5];
+    q_andi(ctx, 0, 4, 1); let skm = q_bc(ctx, 0, 0);
+    q_mullw(ctx, 8, 8, 5); q_add(ctx, 8, 8, 6); q_mullw(ctx, 7, 7, 5);
+    q_patch_b(ctx, skm, ctx[5]);
+    q_srwi(ctx, 4, 4, 1); q_cmpwi(ctx, 4, 0); let skd = q_bc(ctx, 0, 0);
+    q_mr(ctx, 9, 6); q_mullw(ctx, 6, 6, 5); q_add(ctx, 6, 6, 9); q_mullw(ctx, 5, 5, 5);
+    let bj = q_b(ctx, 0); q_patch_b(ctx, bj, lp);
+    q_patch_b(ctx, skd, ctx[5]);
+    q_mullw(ctx, r_x, r_x, 7); q_add(ctx, r_x, r_x, 8);
+    q_imm32(ctx, r_i, lim); q_patch_b(ctx, ska, ctx[5]);
+}
+fn q_emit_gf2_step(ctx: int, r: int, k1: int, k2: int, k3: int) { q_emit_xor_shl(ctx, r, k1); q_emit_xor_asr(ctx, r, k2); q_emit_xor_shl(ctx, r, k3); }

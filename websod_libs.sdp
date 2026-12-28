@@ -1,0 +1,174 @@
+// WebSod Standard Libraries (websod_libs.sdp)
+// Original implementations: drm, video (RLE), blur, transparent, shell, boot-init, image-insert, ui-kit
+
+import websod;
+import sdp_os_ext;
+
+#define WSOD_NODE_IMAGE   10u
+#define WSOD_NODE_VIDEO   11u
+#define WSOD_CAP_SHELL    0x80u
+#define WSOD_CAP_DRM      0x100u
+
+// 1. DRM (software-level AES-256-GCM timed license envelope; NOT hardware TEE)
+fn wl_drm_seal(out_path: char*, data: uint8_t*, len: int64_t, key32: uint8_t*, expiry_unix: uint64_t) -> bool {
+    uint8_t nonce[12];
+    if (!rng_bytes(nonce, 12)) return false;
+    ByteBuf b = ByteBuf_new(len + 16);
+    for (int i = 0; i < 8; i++) ByteBuf_u8(&b, (int64_t)((expiry_unix >> (i * 8)) & 0xFFu));
+    for (int64_t i = 0; i < len; i++) ByteBuf_u8(&b, data[i]);
+    bool ok = wsod_pack(out_path, WSOD_CIPHER_AES256_DEFAULT, WSOD_CAP_DRM, &b, key32, nonce);
+    free(b.data);
+    return ok;
+}
+
+fn wl_drm_open(path: char*, key32: uint8_t*, now_unix: uint64_t, out_buf: ByteBuf*) -> bool {
+    uint32_t caps = 0; uint32_t suite = 0;
+    if (!wsod_unpack(path, key32, out_buf, &caps, &suite)) return false;
+    if ((caps & WSOD_CAP_DRM) == 0u || out_buf->len < 8) { free(out_buf->data); return false; }
+    uint64_t exp = 0;
+    for (int i = 0; i < 8; i++) exp |= ((uint64_t)out_buf->data[i]) << (i * 8);
+    if (now_unix > exp) { fprintf(stderr, "[wsod-drm] license expired\n"); free(out_buf->data); return false; }
+    return true;
+}
+
+// 2. Transparent (Porter-Duff source-over RGBA alpha blending)
+fn wl_alpha_blend(dst_rgba: uint32_t, src_rgba: uint32_t) -> uint32_t {
+    uint32_t sa = (src_rgba >> 24) & 255u;
+    if (sa == 255u) return src_rgba;
+    if (sa == 0u) return dst_rgba;
+    uint32_t inv = 255u - sa;
+    uint32_t sr = (src_rgba >> 16) & 255u; uint32_t sg = (src_rgba >> 8) & 255u; uint32_t sb = src_rgba & 255u;
+    uint32_t dr = (dst_rgba >> 16) & 255u; uint32_t dg = (dst_rgba >> 8) & 255u; uint32_t db = dst_rgba & 255u;
+    uint32_t rr = (sr * sa + dr * inv) / 255u;
+    uint32_t rg = (sg * sa + dg * inv) / 255u;
+    uint32_t rb = (sb * sa + db * inv) / 255u;
+    return 0xFF000000u | (rr << 16) | (rg << 8) | rb;
+}
+
+// 3. Blur (2-pass separable ARGB box blur)
+fn wl_box_blur(fb: uint32_t*, w: int32_t, h: int32_t, radius: int32_t) {
+    if (!fb || w <= 0 || h <= 0 || radius <= 0) return;
+    uint32_t* tmp = (uint32_t*)malloc((size_t)w * (size_t)h * 4u);
+    if (!tmp) return;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t sr = 0; uint32_t sg = 0; uint32_t sb = 0; uint32_t n = 0;
+            int x0 = x - radius; if (x0 < 0) x0 = 0;
+            int x1 = x + radius; if (x1 >= w) x1 = w - 1;
+            for (int k = x0; k <= x1; k++) {
+                uint32_t p = fb[y * w + k];
+                sr += (p >> 16) & 255u; sg += (p >> 8) & 255u; sb += p & 255u; n++;
+            }
+            tmp[y * w + x] = 0xFF000000u | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t sr = 0; uint32_t sg = 0; uint32_t sb = 0; uint32_t n = 0;
+            int y0 = y - radius; if (y0 < 0) y0 = 0;
+            int y1 = y + radius; if (y1 >= h) y1 = h - 1;
+            for (int k = y0; k <= y1; k++) {
+                uint32_t p = tmp[k * w + x];
+                sr += (p >> 16) & 255u; sg += (p >> 8) & 255u; sb += p & 255u; n++;
+            }
+            fb[y * w + x] = 0xFF000000u | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+        }
+    }
+    free(tmp);
+}
+
+// 4. Video (RLE grayscale/color multi-frame encoder/decoder for .wsod)
+fn wl_rle_encode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
+    int64_t i = 0;
+    while (i < len) {
+        uint8_t v = src[i]; int64_t run = 1;
+        while (i + run < len && src[i + run] == v && run < 255) run++;
+        ByteBuf_u8(out, run); ByteBuf_u8(out, (int64_t)v);
+        i += run;
+    }
+}
+
+fn wl_rle_decode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
+    for (int64_t i = 0; i + 1 < len; i += 2) {
+        int run = (int)src[i]; uint8_t v = src[i + 1];
+        for (int k = 0; k < run; k++) ByteBuf_u8(out, (int64_t)v);
+    }
+}
+
+// 5. Image-Insert (embed raw P6 PPM / arbitrary image bytes in WSOD_NODE_IMAGE)
+fn wl_image_insert(ast: ByteBuf*, img_path: char*) -> bool {
+    FILE* f = fopen(img_path, "rb"); if (!f) return false;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 4194304) { fclose(f); return false; }
+    uint8_t* raw = (uint8_t*)malloc((size_t)sz); if (!raw) { fclose(f); return false; }
+    fread(raw, 1, (size_t)sz, f); fclose(f);
+    ByteBuf_u8(ast, (int64_t)WSOD_NODE_IMAGE);
+    ByteBuf_u32_le(ast, 0); ByteBuf_u32_le(ast, 0); ByteBuf_u32_le(ast, (int64_t)sz);
+    for (long i = 0; i < sz; i++) ByteBuf_u8(ast, (int64_t)raw[i]);
+    free(raw);
+    return true;
+}
+
+// 6. Shell (capability-gated strict allowlist command runner)
+fn wl_shell_exec(caps: uint32_t, cmd: char*) -> int {
+    if ((caps & WSOD_CAP_SHELL) == 0u) { fprintf(stderr, "[wsod-shell] denied: missing WSOD_CAP_SHELL\n"); return -1; }
+    if (!cmd) return -1;
+    if (strcmp(cmd, "uname") == 0 || strcmp(cmd, "pwd") == 0 || strcmp(cmd, "date") == 0 || strcmp(cmd, "ls") == 0) {
+        return system(cmd);
+    }
+    fprintf(stderr, "[wsod-shell] blocked command '%s' (not in allowlist)\n", cmd);
+    return -2;
+}
+
+// 7. UI-Kit (original utility component tokens inspired by modern CSS systems)
+fn wl_uikit_color(token: char*) -> uint32_t {
+    if (strcmp(token, "primary") == 0) return 0xFF0284C7u;
+    if (strcmp(token, "success") == 0) return 0xFF16A34Au;
+    if (strcmp(token, "danger") == 0)  return 0xFFDC2626u;
+    if (strcmp(token, "warning") == 0) return 0xFFD97706u;
+    if (strcmp(token, "dark") == 0)    return 0xFF0F172Au;
+    if (strcmp(token, "glass") == 0)   return 0xB81E293Bu;
+    return 0xFFF8FAFCu;
+}
+
+// 8. Boot-Init (generates real 512B bootable BIOS MBR or UEFI EFI WebSod OS launcher)
+fn wl_boot_init(mode: char*, out_path: char*) -> int {
+    if (strcmp(mode, "uefi") == 0) {
+        bool ok = ox_emit_uefi(out_path, 0);
+        printf("[websod boot-init] wrote UEFI x64 EFI image -> %s (%s)\n", out_path, ok ? "OK" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    bool ok = ox_emit_bios_mbr("WebSod Boot-Init v1.0 (AES-256-GCM ready)", out_path);
+    printf("[websod boot-init] wrote 512B bootable x86 BIOS MBR (0x55AA) -> %s (%s)\n", out_path, ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+fn wl_libs_selftest(void) -> int {
+    // Test transparent alpha blend
+    uint32_t bl = wl_alpha_blend(0xFF000000u, 0x80FFFFFFu);
+    if (((bl >> 16) & 255u) < 120u) { fprintf(stderr, "[wl] alpha blend FAIL\n"); return 1; }
+    // Test box blur
+    uint32_t fb[16]; for (int i = 0; i < 16; i++) fb[i] = 0xFF000000u; fb[5] = 0xFFFFFFFFu;
+    wl_box_blur(fb, 4, 4, 1);
+    if (fb[5] == 0xFFFFFFFFu || fb[5] == 0xFF000000u) { fprintf(stderr, "[wl] blur FAIL\n"); return 1; }
+    // Test video RLE roundtrip
+    uint8_t raw[12] = { 1,1,1,1, 9,9,9, 0,0,0,0,0 };
+    ByteBuf enc = ByteBuf_new(32); ByteBuf dec = ByteBuf_new(32);
+    wl_rle_encode(raw, 12, &enc); wl_rle_decode(enc.data, enc.len, &dec);
+    if (dec.len != 12 || memcmp(raw, dec.data, 12) != 0) { fprintf(stderr, "[wl] video RLE FAIL\n"); return 1; }
+    free(enc.data); free(dec.data);
+    // Test DRM seal/open/expiry
+    uint8_t k[32]; for (int i = 0; i < 32; i++) k[i] = (uint8_t)(i + 7);
+    uint8_t secret[6] = "MOVIE";
+    if (!wl_drm_seal(".t_drm.wsod", secret, 5, k, 2000000000ULL)) { fprintf(stderr, "[wl] drm seal FAIL\n"); return 1; }
+    ByteBuf out; memset(&out, 0, sizeof(ByteBuf));
+    if (wl_drm_open(".t_drm.wsod", k, 2100000000ULL, &out)) { fprintf(stderr, "[wl] drm expiry FAIL\n"); return 1; }
+    if (!wl_drm_open(".t_drm.wsod", k, 1800000000ULL, &out)) { fprintf(stderr, "[wl] drm open FAIL\n"); return 1; }
+    free(out.data); remove(".t_drm.wsod");
+    // Test shell capability denial
+    if (wl_shell_exec(0u, "pwd") != -1) { fprintf(stderr, "[wl] shell cap FAIL\n"); return 1; }
+    // Test UI-Kit tokens
+    if (wl_uikit_color("primary") != 0xFF0284C7u) { fprintf(stderr, "[wl] uikit FAIL\n"); return 1; }
+    printf("[websod-libs] selftest OK (drm, video-RLE, blur, transparent, shell-cap, ui-kit)\n");
+    return 0;
+}

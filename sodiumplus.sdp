@@ -11,6 +11,14 @@ import sdp_x86;
 import sdp_ppc64;
 import sdp_cross;
 import sdp_os_targets;
+import sdp_os_ext;
+import sdp_arch_ext;
+import sdp_full_backends;
+import websod_libs;
+import sdp_tools_ext;
+import sdp_full_coverage;
+import sdp_host_server;
+import secureweb;
 import websod_gfx;
 import spm;
 import sdp_ndk;
@@ -1122,6 +1130,8 @@ fn sdp_print_help(void) {
     printf("  sodiumplus spm <cmd>                    init | add | install | remove | list | update | search\n");
     printf("  sodiumplus ndk <cmd>                    selftest | info | new-app <name> | build-so <c> <so>\n");
     printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
+    printf("  sodiumplus host-server [ip|domain] [f.] Secure read-only file server\n");
+    printf("  sodiumplus secureweb <cmd>              SWP/1 zero-CA pinned ChaCha20+AES-256-GCM\n");
     printf("  sodiumplus browse <url|ws|wsod> [key]   Live interactive WebSod browser\n");
     printf("  sodiumplus ide [file.sdp|setup-vscode]  Split-pane IDE or VS Code extension\n");
     printf("  sodiumplus tutorial                     Show SodiumPlus tutorial location\n");
@@ -1234,6 +1244,11 @@ fn main(argc: int, argv: char**) -> int {
     if (strcmp(argv[1], "spm") == 0) return spm_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "ndk") == 0) return sdp_ndk_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "ide") == 0) return sdp_ide_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "lint") == 0 && argc >= 3) return tx_lint_file(argv[2]);
+    if (strcmp(argv[1], "sign") == 0 && argc >= 4) return tx_sign_file(argv[2], argv[3]);
+    if (strcmp(argv[1], "lsp") == 0) return tx_lsp_stdio();
+    if (strcmp(argv[1], "host-server") == 0) return sdp_host_server_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "secureweb") == 0) return swp_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "tutorial") == 0) { printf("See TUTORIAL.md for the full SodiumPlus & WebSod guide.\n"); return 0; }
     if (strcmp(argv[1], "fmt") == 0 && argc >= 3) return sdp_fmt_file(argv[2]);
     if (strcmp(argv[1], "doc") == 0 && argc >= 3) return sdp_doc_file(argv[2]);
@@ -1269,6 +1284,8 @@ fn main(argc: int, argv: char**) -> int {
         if (argc >= 3 && strcmp(argv[2], "wsod2sdp") == 0 && argc >= 5) {
             return wsod2sdp_convert(argv[3], argv[4], argc >= 6 ? argv[5] : "");
         }
+        if (argc >= 3 && strcmp(argv[2], "libs-test") == 0) return wl_libs_selftest();
+        if (argc >= 4 && strcmp(argv[2], "boot-init") == 0) return wl_boot_init(argv[3], argc >= 5 ? argv[4] : "websod_boot.img");
         return websod_gfx_cli(argc - 1, argv + 1); }
     
     
@@ -1367,9 +1384,23 @@ fn main(argc: int, argv: char**) -> int {
         else if (strcmp(argv[i], "--os") == 0 && i + 1 < argc) snprintf(target_os, sizeof(target_os), "%s", argv[++i]);
     }
     if (strcmp(target_os, "linux") != 0) {
+        if (strcmp(target_os, "windows") == 0) { return win64_compile_file(argv[1], out_path) ? 0 : 1; }
+        if (strcmp(target_os, "android") == 0) { return emit_android_apk(argv[1], out_path) ? 0 : 1; }
+        int fc = fb_compile_full(argv[1], out_path, target_os, target_arch);
+        if (fc == 0) return 0;
+        if (fc == 1) return 1;
         if (!ost_compile_target(argv[1], out_path, target_os, target_arch)) return 1;
         return 0;
     }
+    int fbc = fb_compile_full(argv[1], out_path, target_os, target_arch);
+    if (fbc == 0) return 0;
+    if (fbc == 1) return 1;
+    int fc_rc = fc_compile_arch(argv[1], out_path, target_arch);
+    if (fc_rc == 0) return 0;
+    if (fc_rc == 1) return 1;
+    int arc = ax_try_compile(argv[1], out_path, target_arch);
+    if (arc == 0) return 0;
+    if (arc == 1) return 1;
     FILE* pf = fopen(argv[1], "rb");
     bool need_c = false;
     if (pf) {

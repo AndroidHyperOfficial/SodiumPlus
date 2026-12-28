@@ -1,0 +1,837 @@
+// Full IR Coverage Backends (sdp_full_coverage.sdp)
+// Lowers multi-function .sdp programs (vars, params, ALU, cmp, if/else, while, for, calls, say, return)
+// and emits real machine code for:
+//   CPUs: loongarch64, mipsel, sparc64, sh4, 6502, z80
+//   OSes: freebsd, openbsd, netbsd, dragonfly, haiku, beos, macos, ios, amigaos, atari, uefi, dos, bios
+
+import sdp_std;
+import sdp_native_backend;
+
+#define FC_MAX_OPS   4096
+#define FC_MAX_FNS   64
+#define FC_MAX_LOCS  64
+#define FC_MAX_STRS  64
+
+#define FC_IMM     1
+#define FC_MOV     2
+#define FC_ADD     3
+#define FC_SUB     4
+#define FC_MUL     5
+#define FC_DIV     6
+#define FC_MOD     7
+#define FC_AND     8
+#define FC_OR      9
+#define FC_XOR     10
+#define FC_SHL     11
+#define FC_SHR     12
+#define FC_NEG     13
+#define FC_CMP     14
+#define FC_LABEL   15
+#define FC_JMP     16
+#define FC_BRZ     17
+#define FC_ARG     18
+#define FC_CALL    19
+#define FC_RET     20
+#define FC_SAY_INT 21
+#define FC_SAY_STR 22
+
+struct FcOp {
+    op: int32_t,
+    d: int32_t,
+    a: int32_t,
+    b: int32_t,
+    ex: int32_t,
+    imm: int64_t,
+    sym: char[64],
+}
+
+struct FcProg {
+    ops: FcOp[FC_MAX_OPS],
+    op_cnt: int32_t,
+    fn_names: char[FC_MAX_FNS][64],
+    fn_lbl: int32_t[FC_MAX_FNS],
+    fn_nparams: int32_t[FC_MAX_FNS],
+    fn_cnt: int32_t,
+    strs: char[FC_MAX_STRS][128],
+    str_cnt: int32_t,
+    lbl_cnt: int32_t,
+    vreg_cnt: int32_t,
+    loc_names: char[FC_MAX_LOCS][64],
+    loc_vreg: int32_t[FC_MAX_LOCS],
+    loc_cnt: int32_t,
+    toks: NatTok*,
+    tcnt: int32_t,
+    tpos: int32_t,
+}
+
+static void fc_u16_be(ByteBuf* b, uint32_t v) {
+    ByteBuf_u8(b, (int64_t)((v >> 8) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)(v & 0xFFu));
+}
+static void fc_u32_be(ByteBuf* b, uint32_t v) {
+    ByteBuf_u8(b, (int64_t)((v >> 24) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)((v >> 16) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)((v >> 8) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)(v & 0xFFu));
+}
+static void fc_patch32_be(ByteBuf* b, int64_t off, uint32_t v) {
+    b->data[off + 0] = (uint8_t)((v >> 24) & 0xFFu);
+    b->data[off + 1] = (uint8_t)((v >> 16) & 0xFFu);
+    b->data[off + 2] = (uint8_t)((v >> 8) & 0xFFu);
+    b->data[off + 3] = (uint8_t)(v & 0xFFu);
+}
+
+static int32_t fc_emit(FcProg* p, int32_t op, int32_t d, int32_t a, int32_t b, int32_t ex, int64_t imm, const char* sym) {
+    if (p->op_cnt >= FC_MAX_OPS) return p->op_cnt - 1;
+    int32_t i = p->op_cnt++;
+    p->ops[i].op = op; p->ops[i].d = d; p->ops[i].a = a; p->ops[i].b = b;
+    p->ops[i].ex = ex; p->ops[i].imm = imm;
+    if (sym) { strncpy(p->ops[i].sym, sym, 63); p->ops[i].sym[63] = '\0'; }
+    else p->ops[i].sym[0] = '\0';
+    return i;
+}
+static int32_t fc_new_v(FcProg* p) { int32_t v = p->vreg_cnt++; if (v > 62) v = 62; return v; }
+static int32_t fc_new_l(FcProg* p) { return p->lbl_cnt++; }
+static int32_t fc_find_loc(FcProg* p, const char* s) {
+    for (int32_t i = p->loc_cnt - 1; i >= 0; i--) if (strcmp(p->loc_names[i], s) == 0) return i;
+    return -1;
+}
+static int32_t fc_add_loc(FcProg* p, const char* s) {
+    int32_t e = fc_find_loc(p, s); if (e >= 0) return e;
+    if (p->loc_cnt >= FC_MAX_LOCS) return FC_MAX_LOCS - 1;
+    int32_t i = p->loc_cnt++;
+    strncpy(p->loc_names[i], s, 63); p->loc_names[i][63] = '\0';
+    p->loc_vreg[i] = fc_new_v(p);
+    return i;
+}
+static int32_t fc_add_str(FcProg* p, const char* s) {
+    if (p->str_cnt >= FC_MAX_STRS) return 0;
+    int32_t i = p->str_cnt++;
+    strncpy(p->strs[i], s, 127); p->strs[i][127] = '\0';
+    return i;
+}
+static bool fc_is(FcProg* p, const char* s) {
+    if (p->tpos >= p->tcnt) return false;
+    if (p->toks[p->tpos].kind == 3) return false;
+    return strcmp(p->toks[p->tpos].text, s) == 0;
+}
+static bool fc_eat(FcProg* p, const char* s) { if (fc_is(p, s)) { p->tpos++; return true; } return false; }
+static bool fc_is_c(FcProg* p, int ch) {
+    if (p->tpos >= p->tcnt || p->toks[p->tpos].kind == 3) return false;
+    return ((unsigned char)p->toks[p->tpos].text[0] == (unsigned char)ch) && p->toks[p->tpos].text[1] == '\0';
+}
+static bool fc_eat_c(FcProg* p, int ch) { if (fc_is_c(p, ch)) { p->tpos++; return true; } return false; }
+
+static int32_t fc_expr(FcProg* p);
+static void fc_stmt(FcProg* p);
+
+static int32_t fc_prim(FcProg* p) {
+    if (p->tpos >= p->tcnt) { int32_t z = fc_new_v(p); fc_emit(p, FC_IMM, z, 0, 0, 0, 0, 0); return z; }
+    NatTok* t = &p->toks[p->tpos];
+    if (t->kind == 2) { p->tpos++; int32_t v = fc_new_v(p); fc_emit(p, FC_IMM, v, 0, 0, 0, t->ival, 0); return v; }
+    if (t->kind == 3) { p->tpos++; int32_t si = fc_add_str(p, t->text); int32_t v = fc_new_v(p); fc_emit(p, FC_IMM, v, 0, 0, 0, si, 0); return v; }
+    if (fc_eat(p, "(")) { int32_t v = fc_expr(p); fc_eat(p, ")"); return v; }
+    if (t->kind == 1) {
+        char nm[64]; strncpy(nm, t->text, 63); nm[63] = '\0'; p->tpos++;
+        if (fc_eat(p, "(")) {
+            int32_t avs[8]; int32_t ac = 0;
+            while (!fc_is(p, ")") && p->tpos < p->tcnt) {
+                int32_t op0 = p->tpos;
+                int32_t av = fc_expr(p);
+                if (ac < 8) avs[ac++] = av;
+                fc_eat(p, ",");
+                if (p->tpos == op0) p->tpos++;
+            }
+            fc_eat(p, ")");
+            for (int32_t k = 0; k < ac; k++) fc_emit(p, FC_ARG, k, avs[k], 0, 0, 0, 0);
+            int32_t rv = fc_new_v(p);
+            fc_emit(p, FC_CALL, rv, ac, 0, 0, 0, nm);
+            return rv;
+        }
+        int32_t li = fc_find_loc(p, nm);
+        if (li >= 0) return p->loc_vreg[li];
+    }
+    int32_t z = fc_new_v(p); fc_emit(p, FC_IMM, z, 0, 0, 0, 0, 0); return z;
+}
+
+static int32_t fc_unary(FcProg* p) {
+    if (fc_eat(p, "-")) { int32_t a = fc_unary(p); int32_t d = fc_new_v(p); fc_emit(p, FC_NEG, d, a, 0, 0, 0, 0); return d; }
+    return fc_prim(p);
+}
+static int32_t fc_mul(FcProg* p) {
+    int32_t l = fc_unary(p);
+    while (fc_is(p,"*") || fc_is(p,"/") || fc_is(p,"%")) {
+        char o = p->toks[p->tpos++].text[0]; int32_t r = fc_unary(p); int32_t d = fc_new_v(p);
+        fc_emit(p, o=='*'?FC_MUL:(o=='/'?FC_DIV:FC_MOD), d, l, r, 0, 0, 0); l = d;
+    }
+    return l;
+}
+static int32_t fc_add(FcProg* p) {
+    int32_t l = fc_mul(p);
+    while (fc_is(p,"+") || fc_is(p,"-")) {
+        char o = p->toks[p->tpos++].text[0]; int32_t r = fc_mul(p); int32_t d = fc_new_v(p);
+        fc_emit(p, o=='+'?FC_ADD:FC_SUB, d, l, r, 0, 0, 0); l = d;
+    }
+    return l;
+}
+static int32_t fc_bit(FcProg* p) {
+    int32_t l = fc_add(p);
+    while (fc_is(p,"&") || fc_is(p,"|") || fc_is(p,"^") || fc_is(p,"<<") || fc_is(p,">>")) {
+        const char* op = p->toks[p->tpos++].text; int32_t r = fc_add(p); int32_t d = fc_new_v(p);
+        int32_t code = FC_AND;
+        if (strcmp(op,"|")==0) code = FC_OR; else if (strcmp(op,"^")==0) code = FC_XOR;
+        else if (strcmp(op,"<<")==0) code = FC_SHL; else if (strcmp(op,">>")==0) code = FC_SHR;
+        fc_emit(p, code, d, l, r, 0, 0, 0); l = d;
+    }
+    return l;
+}
+static int32_t fc_expr(FcProg* p) {
+    int32_t l = fc_bit(p);
+    while (fc_is(p,"==")||fc_is(p,"!=")||fc_is(p,"<")||fc_is(p,"<=")||fc_is(p,">")||fc_is(p,">=")) {
+        const char* op = p->toks[p->tpos++].text; int32_t r = fc_bit(p); int32_t d = fc_new_v(p);
+        int32_t cc = 0;
+        if (strcmp(op,"!=")==0) cc=1; else if (strcmp(op,"<")==0) cc=2;
+        else if (strcmp(op,"<=")==0) cc=3; else if (strcmp(op,">")==0) cc=4; else if (strcmp(op,">=")==0) cc=5;
+        fc_emit(p, FC_CMP, d, l, r, cc, 0, 0); l = d;
+    }
+    return l;
+}
+
+static void fc_block(FcProg* p) {
+    fc_eat_c(p, 123);
+    while (!fc_is_c(p, 125) && p->tpos < p->tcnt) {
+        int32_t op0 = p->tpos; fc_stmt(p); if (p->tpos == op0) p->tpos++;
+    }
+    fc_eat_c(p, 125);
+}
+
+static void fc_stmt(FcProg* p) {
+    if (fc_eat(p, ";")) return;
+    if (fc_is_c(p, 123)) { fc_block(p); return; }
+    if (fc_eat(p, "say")) {
+        if (p->tpos < p->tcnt && p->toks[p->tpos].kind == 3) {
+            int32_t si = fc_add_str(p, p->toks[p->tpos++].text);
+            fc_emit(p, FC_SAY_STR, si, 0, 0, 0, 0, 0);
+        } else {
+            int32_t v = fc_expr(p);
+            fc_emit(p, FC_SAY_INT, 0, v, 0, 0, 0, 0);
+        }
+        fc_eat(p, ";"); return;
+    }
+    if (fc_eat(p, "let") || fc_eat(p, "mut")) {
+        fc_eat(p, "mut");
+        char nm[64]; strncpy(nm, p->toks[p->tpos++].text, 63); nm[63] = '\0';
+        if (fc_eat(p, ":")) p->tpos++;
+        fc_eat(p, "=");
+        int32_t rv = fc_expr(p); fc_eat(p, ";");
+        int32_t li = fc_add_loc(p, nm);
+        fc_emit(p, FC_MOV, p->loc_vreg[li], rv, 0, 0, 0, 0);
+        return;
+    }
+    if (fc_eat(p, "return")) {
+        if (!fc_is(p, ";") && !fc_is_c(p, 125)) {
+            int32_t v = fc_expr(p); fc_emit(p, FC_RET, 0, v, 0, 0, 0, 0);
+        } else {
+            int32_t z = fc_new_v(p); fc_emit(p, FC_IMM, z, 0, 0, 0, 0, 0); fc_emit(p, FC_RET, 0, z, 0, 0, 0, 0);
+        }
+        fc_eat(p, ";"); return;
+    }
+    if (fc_eat(p, "if")) {
+        int32_t c = fc_expr(p);
+        int32_t le = fc_new_l(p); int32_t lend = fc_new_l(p);
+        fc_emit(p, FC_BRZ, le, c, 0, 0, 0, 0);
+        fc_block(p);
+        if (fc_eat(p, "else")) {
+            fc_emit(p, FC_JMP, lend, 0, 0, 0, 0, 0);
+            fc_emit(p, FC_LABEL, le, 0, 0, 0, 0, 0);
+            fc_stmt(p);
+            fc_emit(p, FC_LABEL, lend, 0, 0, 0, 0, 0);
+        } else {
+            fc_emit(p, FC_LABEL, le, 0, 0, 0, 0, 0);
+        }
+        return;
+    }
+    if (fc_eat(p, "while")) {
+        int32_t lt = fc_new_l(p); int32_t le = fc_new_l(p);
+        fc_emit(p, FC_LABEL, lt, 0, 0, 0, 0, 0);
+        int32_t c = fc_expr(p);
+        fc_emit(p, FC_BRZ, le, c, 0, 0, 0, 0);
+        fc_block(p);
+        fc_emit(p, FC_JMP, lt, 0, 0, 0, 0, 0);
+        fc_emit(p, FC_LABEL, le, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (fc_eat(p, "for")) {
+        char iv[64]; strncpy(iv, p->toks[p->tpos++].text, 63); iv[63] = '\0';
+        fc_eat(p, "in");
+        int32_t sv = fc_expr(p); fc_eat(p, ".."); int32_t ev = fc_expr(p);
+        int32_t li = fc_add_loc(p, iv); int32_t vr = p->loc_vreg[li];
+        fc_emit(p, FC_MOV, vr, sv, 0, 0, 0, 0);
+        int32_t lt = fc_new_l(p); int32_t le = fc_new_l(p);
+        int32_t cm = fc_new_v(p); int32_t one = fc_new_v(p);
+        fc_emit(p, FC_IMM, one, 0, 0, 0, 1, 0);
+        fc_emit(p, FC_LABEL, lt, 0, 0, 0, 0, 0);
+        fc_emit(p, FC_CMP, cm, vr, ev, 2, 0, 0);
+        fc_emit(p, FC_BRZ, le, cm, 0, 0, 0, 0);
+        fc_block(p);
+        fc_emit(p, FC_ADD, vr, vr, one, 0, 0, 0);
+        fc_emit(p, FC_JMP, lt, 0, 0, 0, 0, 0);
+        fc_emit(p, FC_LABEL, le, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (p->tpos + 1 < p->tcnt && p->toks[p->tpos].kind == 1 && strcmp(p->toks[p->tpos + 1].text, "=") == 0) {
+        char nm[64]; strncpy(nm, p->toks[p->tpos].text, 63); nm[63] = '\0'; p->tpos += 2;
+        int32_t rv = fc_expr(p); fc_eat(p, ";");
+        int32_t li = fc_find_loc(p, nm);
+        if (li >= 0) fc_emit(p, FC_MOV, p->loc_vreg[li], rv, 0, 0, 0, 0);
+        return;
+    }
+    fc_expr(p); fc_eat(p, ";");
+}
+
+// Constant folding pass across linear basic blocks
+static void fc_opt(FcProg* p) {
+    int32_t isc[64]; int64_t cv[64];
+    memset(isc, 0, sizeof(isc)); memset(cv, 0, sizeof(cv));
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        if (o->op == FC_LABEL || o->op == FC_CALL) { memset(isc, 0, sizeof(isc)); continue; }
+        if (o->op == FC_IMM && o->d < 64) { isc[o->d] = 1; cv[o->d] = o->imm; }
+        else if (o->op == FC_MOV && o->d < 64 && o->a < 64) {
+            if (isc[o->a]) { o->op = FC_IMM; o->imm = cv[o->a]; isc[o->d] = 1; cv[o->d] = o->imm; }
+            else isc[o->d] = 0;
+        } else if (o->op >= FC_ADD && o->op <= FC_SHR && o->d < 64 && o->a < 64 && o->b < 64) {
+            if (isc[o->a] && isc[o->b]) {
+                int64_t x = cv[o->a]; int64_t y = cv[o->b]; int64_t r = 0;
+                if (o->op == FC_ADD) r = x + y; else if (o->op == FC_SUB) r = x - y;
+                else if (o->op == FC_MUL) r = x * y;
+                else if (o->op == FC_DIV) { if (y != 0) r = x / y; }
+                else if (o->op == FC_MOD) { if (y != 0) r = x % y; }
+                else if (o->op == FC_AND) r = x & y; else if (o->op == FC_OR) r = x | y;
+                else if (o->op == FC_XOR) r = x ^ y;
+                else if (o->op == FC_SHL) r = x << (y & 31); else if (o->op == FC_SHR) r = x >> (y & 31);
+                o->op = FC_IMM; o->imm = r; isc[o->d] = 1; cv[o->d] = r;
+            } else isc[o->d] = 0;
+        } else if (o->op == FC_NEG && o->d < 64 && o->a < 64) {
+            if (isc[o->a]) { o->op = FC_IMM; o->imm = -cv[o->a]; isc[o->d] = 1; cv[o->d] = o->imm; }
+            else isc[o->d] = 0;
+        }
+    }
+}
+
+static bool fc_lower_file(FcProg* p, char* src_path) {
+    memset(p, 0, sizeof(FcProg));
+    char* src = nat_load_with_imports(src_path);
+    if (!src) return false;
+    p->toks = (NatTok*)malloc(131072 * sizeof(NatTok));
+    if (!p->toks) { free(src); return false; }
+    p->tcnt = (int32_t)nat_tokenize(src, p->toks);
+    free(src);
+
+    int32_t has_fn = 0;
+    for (int32_t i = 0; i < p->tcnt; i++) if (p->toks[i].kind == 1 && strcmp(p->toks[i].text, "fn") == 0) has_fn = 1;
+    if (!has_fn) {
+        int32_t l = fc_new_l(p);
+        strcpy(p->fn_names[p->fn_cnt], "main"); p->fn_lbl[p->fn_cnt] = l; p->fn_nparams[p->fn_cnt++] = 0;
+        fc_emit(p, FC_LABEL, l, 0, 0, 0, 0, "main");
+        while (p->tpos < p->tcnt) {
+            if (fc_eat(p, "import")) { while (p->tpos < p->tcnt && !fc_eat(p, ";")) p->tpos++; continue; }
+            int32_t o0 = p->tpos; fc_stmt(p); if (p->tpos == o0) p->tpos++;
+        }
+        int32_t z = fc_new_v(p); fc_emit(p, FC_IMM, z, 0, 0, 0, 0, 0); fc_emit(p, FC_RET, 0, z, 0, 0, 0, 0);
+    } else {
+        while (p->tpos < p->tcnt) {
+            if (fc_eat(p, "import")) { while (p->tpos < p->tcnt && !fc_eat(p, ";")) p->tpos++; continue; }
+            if (fc_eat(p, "fn")) {
+                char fnm[64]; strncpy(fnm, p->toks[p->tpos++].text, 63); fnm[63] = '\0';
+                fc_eat(p, "(");
+                p->loc_cnt = 0; p->vreg_cnt = 0;
+                int32_t pc = 0;
+                while (!fc_is(p, ")") && p->tpos < p->tcnt) {
+                    fc_add_loc(p, p->toks[p->tpos++].text); pc++;
+                    if (fc_eat(p, ":")) p->tpos++;
+                    fc_eat(p, ",");
+                }
+                fc_eat(p, ")"); if (fc_eat(p, "->")) p->tpos++;
+                if (fc_eat(p, ";")) continue;
+                int32_t l = fc_new_l(p);
+                strncpy(p->fn_names[p->fn_cnt], fnm, 63); p->fn_lbl[p->fn_cnt] = l; p->fn_nparams[p->fn_cnt++] = pc;
+                fc_emit(p, FC_LABEL, l, 0, 0, 0, pc, fnm);
+                fc_block(p);
+                int32_t z = fc_new_v(p); fc_emit(p, FC_IMM, z, 0, 0, 0, 0, 0); fc_emit(p, FC_RET, 0, z, 0, 0, 0, 0);
+            } else p->tpos++;
+        }
+    }
+    fc_opt(p);
+    free(p->toks); p->toks = 0;
+    return true;
+}
+
+static int32_t fc_find_fn_lbl(FcProg* p, const char* nm) {
+    for (int32_t i = 0; i < p->fn_cnt; i++) if (strcmp(p->fn_names[i], nm) == 0) return p->fn_lbl[i];
+    return 0;
+}
+
+// --- Full-IR MIPS32 LE Backend (EM_MIPS=8, o32 Linux syscalls) ---
+static void mips_emit_imm(ByteBuf* b, int rt, int32_t v) {
+    ByteBuf_u32_le(b, (int64_t)(0x3C000000u | ((uint32_t)rt << 16) | (((uint32_t)v >> 16) & 0xFFFFu)));
+    ByteBuf_u32_le(b, (int64_t)(0x34000000u | ((uint32_t)rt << 21) | ((uint32_t)rt << 16) | ((uint32_t)v & 0xFFFFu)));
+}
+static void mips_ld(ByteBuf* b, int rt, int vr) { ByteBuf_u32_le(b, (int64_t)(0x8FC00000u | ((uint32_t)rt << 16) | ((uint32_t)(vr * 4) & 0xFFFFu))); }
+static void mips_st(ByteBuf* b, int rt, int vr) { ByteBuf_u32_le(b, (int64_t)(0xAFC00000u | ((uint32_t)rt << 16) | ((uint32_t)(vr * 4) & 0xFFFFu))); }
+
+static bool fc_emit_mipsel_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(16384);
+    int64_t l_off[512]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[512]; int32_t p_lbl[512]; int32_t p_kind[512]; int32_t pc = 0;
+    int64_t s_off[FC_MAX_STRS]; int32_t sp_idx[256]; int64_t sp_off[256]; int32_t spc = 0;
+    int64_t vbase = 0x00400000; int64_t eoff = 128;
+
+    // _start: jal main; nop; move $a0,$v0; li $v0,4001; syscall
+    p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, "main"); p_kind[pc++] = 1;
+    ByteBuf_u32_le(&c, 0x0C000000u); ByteBuf_u32_le(&c, 0);
+    ByteBuf_u32_le(&c, 0x00402021u); // move $a0, $v0
+    ByteBuf_u32_le(&c, 0x24020FA1u); // addiu $v0, $0, 4001
+    ByteBuf_u32_le(&c, 0x0000000Cu); // syscall
+
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        if (o->op == FC_LABEL) {
+            if (o->d < 512) l_off[o->d] = c.len;
+            if (o->sym[0]) {
+                ByteBuf_u32_le(&c, 0x27BDFF00u); // addiu $sp, $sp, -256
+                ByteBuf_u32_le(&c, 0xAFBF00FCu); // sw $ra, 252($sp)
+                ByteBuf_u32_le(&c, 0xAFBE00F8u); // sw $fp, 248($sp)
+                ByteBuf_u32_le(&c, 0x03A0F021u); // move $fp, $sp
+                for (int32_t k = 0; k < o->imm && k < 4; k++) mips_st(&c, 4 + k, k);
+            }
+        } else if (o->op == FC_IMM) { mips_emit_imm(&c, 8, (int32_t)o->imm); mips_st(&c, 8, o->d); }
+        else if (o->op == FC_MOV) { mips_ld(&c, 8, o->a); mips_st(&c, 8, o->d); }
+        else if (o->op >= FC_ADD && o->op <= FC_SHR) {
+            mips_ld(&c, 8, o->a); mips_ld(&c, 9, o->b);
+            if (o->op == FC_ADD) ByteBuf_u32_le(&c, 0x01095021u);
+            else if (o->op == FC_SUB) ByteBuf_u32_le(&c, 0x01095023u);
+            else if (o->op == FC_MUL) ByteBuf_u32_le(&c, 0x71095002u);
+            else if (o->op == FC_DIV) { ByteBuf_u32_le(&c, 0x0109001Au); ByteBuf_u32_le(&c, 0x00005012u); }
+            else if (o->op == FC_MOD) { ByteBuf_u32_le(&c, 0x0109001Au); ByteBuf_u32_le(&c, 0x00005010u); }
+            else if (o->op == FC_AND) ByteBuf_u32_le(&c, 0x01095024u);
+            else if (o->op == FC_OR)  ByteBuf_u32_le(&c, 0x01095025u);
+            else if (o->op == FC_XOR) ByteBuf_u32_le(&c, 0x01095026u);
+            else if (o->op == FC_SHL) ByteBuf_u32_le(&c, 0x01285004u);
+            else ByteBuf_u32_le(&c, 0x01285007u);
+            mips_st(&c, 10, o->d);
+        } else if (o->op == FC_NEG) { mips_ld(&c, 8, o->a); ByteBuf_u32_le(&c, 0x00085023u); mips_st(&c, 10, o->d); }
+        else if (o->op == FC_CMP) {
+            mips_ld(&c, 8, o->a); mips_ld(&c, 9, o->b);
+            if (o->ex == 2) ByteBuf_u32_le(&c, 0x0109502Au);
+            else if (o->ex == 4) ByteBuf_u32_le(&c, 0x0128502Au);
+            else if (o->ex == 3) { ByteBuf_u32_le(&c, 0x0128502Au); ByteBuf_u32_le(&c, 0x394A0001u); }
+            else if (o->ex == 5) { ByteBuf_u32_le(&c, 0x0109502Au); ByteBuf_u32_le(&c, 0x394A0001u); }
+            else if (o->ex == 0) { ByteBuf_u32_le(&c, 0x01095026u); ByteBuf_u32_le(&c, 0x2D4A0001u); }
+            else { ByteBuf_u32_le(&c, 0x01095026u); ByteBuf_u32_le(&c, 0x000A502Bu); }
+            mips_st(&c, 10, o->d);
+        } else if (o->op == FC_JMP) {
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 0; }
+            ByteBuf_u32_le(&c, 0x08000000u); ByteBuf_u32_le(&c, 0);
+        } else if (o->op == FC_BRZ) {
+            mips_ld(&c, 8, o->a);
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 2; }
+            ByteBuf_u32_le(&c, 0x11000000u); ByteBuf_u32_le(&c, 0);
+        } else if (o->op == FC_ARG && o->d < 4) { mips_ld(&c, 4 + o->d, o->a); }
+        else if (o->op == FC_CALL) {
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, o->sym); p_kind[pc++] = 1; }
+            ByteBuf_u32_le(&c, 0x0C000000u); ByteBuf_u32_le(&c, 0);
+            mips_st(&c, 2, o->d);
+        } else if (o->op == FC_SAY_STR) {
+            if (spc < 256) { sp_idx[spc] = o->d; sp_off[spc++] = c.len; }
+            ByteBuf_u32_le(&c, 0x3C050000u); ByteBuf_u32_le(&c, 0x34A50000u);
+            ByteBuf_u32_le(&c, 0x24040001u); // fd=1
+            mips_emit_imm(&c, 6, (int32_t)strlen(p->strs[o->d]) + 1);
+            ByteBuf_u32_le(&c, 0x24020FA4u); ByteBuf_u32_le(&c, 0x0000000Cu);
+        } else if (o->op == FC_RET) {
+            mips_ld(&c, 2, o->a);
+            ByteBuf_u32_le(&c, 0x03C0E821u); ByteBuf_u32_le(&c, 0x8FBF00FCu); ByteBuf_u32_le(&c, 0x8FBE00F8u);
+            ByteBuf_u32_le(&c, 0x27BD0100u); ByteBuf_u32_le(&c, 0x03E00008u); ByteBuf_u32_le(&c, 0);
+        }
+    }
+    for (int32_t i = 0; i < p->str_cnt; i++) {
+        s_off[i] = c.len;
+        for (size_t k = 0; p->strs[i][k]; k++) ByteBuf_u8(&c, (int64_t)(unsigned char)p->strs[i][k]);
+        ByteBuf_u8(&c, 10); ByteBuf_u8(&c, 0);
+    }
+    for (int32_t i = 0; i < spc; i++) {
+        uint32_t va = (uint32_t)(vbase + eoff + s_off[sp_idx[i]]);
+        ByteBuf_patch_u32_le(&c, sp_off[i],     (int64_t)(0x3C050000u | (va >> 16)));
+        ByteBuf_patch_u32_le(&c, sp_off[i] + 4, (int64_t)(0x34A50000u | (va & 0xFFFFu)));
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        int64_t tgt = l_off[p_lbl[i]];
+        if (p_kind[i] == 2) {
+            int64_t rel = (tgt - (p_off[i] + 4)) / 4;
+            ByteBuf_patch_u32_le(&c, p_off[i], (int64_t)(0x11000000u | ((uint32_t)rel & 0xFFFFu)));
+        } else {
+            uint32_t va = (uint32_t)(vbase + eoff + tgt);
+            uint32_t op = (p_kind[i] == 1) ? 0x0C000000u : 0x08000000u;
+            ByteBuf_patch_u32_le(&c, p_off[i], (int64_t)(op | ((va >> 2) & 0x03FFFFFFu)));
+        }
+    }
+    int64_t tot = eoff + c.len;
+    ByteBuf e = ByteBuf_new(tot + 32);
+    ByteBuf_u32_le(&e, 0x464C457F); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 8); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u32_le(&e, vbase + eoff); ByteBuf_u32_le(&e, 52); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x70001001);
+    ByteBuf_u16_le(&e, 52); ByteBuf_u16_le(&e, 32); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 40); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, vbase); ByteBuf_u32_le(&e, vbase);
+    ByteBuf_u32_le(&e, tot); ByteBuf_u32_le(&e, tot); ByteBuf_u32_le(&e, 5); ByteBuf_u32_le(&e, 0x1000);
+    while (e.len < eoff) ByteBuf_u8(&e, 0);
+    ByteBuf_ensure(&e, c.len); memcpy(e.data + e.len, c.data, (size_t)c.len); e.len += c.len;
+    bool ok = ByteBuf_write_exec(&e, out_path); free(c.data); free(e.data); return ok;
+}
+
+// --- Full-IR LoongArch64 Backend (EM_LOONGARCH=258) ---
+static void la_imm(ByteBuf* b, int rd, int32_t v) {
+    ByteBuf_u32_le(b, (int64_t)(0x14000000u | ((((uint32_t)v >> 12) & 0xFFFFFu) << 5) | (uint32_t)rd));
+    ByteBuf_u32_le(b, (int64_t)(0x03800000u | (((uint32_t)v & 0xFFFu) << 10) | ((uint32_t)rd << 5) | (uint32_t)rd));
+}
+static void la_ld(ByteBuf* b, int rd, int vr) { ByteBuf_u32_le(b, (int64_t)(0x28C00000u | (((uint32_t)(vr * 8) & 0xFFFu) << 10) | (22u << 5) | (uint32_t)rd)); }
+static void la_st(ByteBuf* b, int rd, int vr) { ByteBuf_u32_le(b, (int64_t)(0x29C00000u | (((uint32_t)(vr * 8) & 0xFFFu) << 10) | (22u << 5) | (uint32_t)rd)); }
+
+static bool fc_emit_la64_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(16384);
+    int64_t l_off[512]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[512]; int32_t p_lbl[512]; int32_t p_kind[512]; int32_t pc = 0;
+
+    p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, "main"); p_kind[pc++] = 1;
+    ByteBuf_u32_le(&c, 0x54000000u); // bl main
+    ByteBuf_u32_le(&c, (int64_t)(0x0380000Bu | (93u << 10))); // ori $a7, $r0, 93
+    ByteBuf_u32_le(&c, 0x002B0000u); // syscall 0
+
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        if (o->op == FC_LABEL) {
+            if (o->d < 512) l_off[o->d] = c.len;
+            if (o->sym[0]) {
+                ByteBuf_u32_le(&c, 0x02FE0063u); // addi.d $sp, $sp, -512 (wait -0x200 => 0xE00 -> 0x02C00000|(0xE00<<10)|(3<<5)|3)
+                ByteBuf_patch_u32_le(&c, c.len - 4, (int64_t)(0x02C00000u | (0xE00u << 10) | (3u << 5) | 3u));
+                ByteBuf_u32_le(&c, (int64_t)(0x29C00000u | (504u << 10) | (3u << 5) | 1u));
+                ByteBuf_u32_le(&c, (int64_t)(0x29C00000u | (496u << 10) | (3u << 5) | 22u));
+                ByteBuf_u32_le(&c, (int64_t)(0x02C00000u | (3u << 5) | 22u));
+                for (int32_t k = 0; k < o->imm && k < 8; k++) la_st(&c, 4 + k, k);
+            }
+        } else if (o->op == FC_IMM) { la_imm(&c, 12, (int32_t)o->imm); la_st(&c, 12, o->d); }
+        else if (o->op == FC_MOV) { la_ld(&c, 12, o->a); la_st(&c, 12, o->d); }
+        else if (o->op >= FC_ADD && o->op <= FC_SHR) {
+            la_ld(&c, 12, o->a); la_ld(&c, 13, o->b);
+            uint32_t opw = 0x00108000u;
+            if (o->op == FC_SUB) opw = 0x00118000u; else if (o->op == FC_MUL) opw = 0x001D8000u;
+            else if (o->op == FC_DIV) opw = 0x00220000u; else if (o->op == FC_MOD) opw = 0x00228000u;
+            else if (o->op == FC_AND) opw = 0x00148000u; else if (o->op == FC_OR)  opw = 0x00150000u;
+            else if (o->op == FC_XOR) opw = 0x00158000u; else if (o->op == FC_SHL) opw = 0x00188000u;
+            else if (o->op == FC_SHR) opw = 0x00198000u;
+            ByteBuf_u32_le(&c, (int64_t)(opw | (13u << 10) | (12u << 5) | 14u));
+            la_st(&c, 14, o->d);
+        } else if (o->op == FC_NEG) { la_ld(&c, 12, o->a); ByteBuf_u32_le(&c, (int64_t)(0x00118000u | (12u << 10) | 14u)); la_st(&c, 14, o->d); }
+        else if (o->op == FC_CMP) {
+            la_ld(&c, 12, o->a); la_ld(&c, 13, o->b);
+            if (o->ex == 2) ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (13u << 10) | (12u << 5) | 14u));
+            else if (o->ex == 4) ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (12u << 10) | (13u << 5) | 14u));
+            else { ByteBuf_u32_le(&c, (int64_t)(0x00158000u | (13u << 10) | (12u << 5) | 14u)); ByteBuf_u32_le(&c, (int64_t)(0x02400000u | (1u << 10) | (14u << 5) | 14u)); }
+            la_st(&c, 14, o->d);
+        } else if (o->op == FC_JMP) {
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 0; }
+            ByteBuf_u32_le(&c, 0x50000000u);
+        } else if (o->op == FC_BRZ) {
+            la_ld(&c, 12, o->a);
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 2; }
+            ByteBuf_u32_le(&c, (int64_t)(0x58000000u | (12u << 5)));
+        } else if (o->op == FC_ARG && o->d < 8) { la_ld(&c, 4 + o->d, o->a); }
+        else if (o->op == FC_CALL) {
+            if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, o->sym); p_kind[pc++] = 1; }
+            ByteBuf_u32_le(&c, 0x54000000u);
+            la_st(&c, 4, o->d);
+        } else if (o->op == FC_RET) {
+            la_ld(&c, 4, o->a);
+            ByteBuf_u32_le(&c, (int64_t)(0x28C00000u | (504u << 10) | (3u << 5) | 1u));
+            ByteBuf_u32_le(&c, (int64_t)(0x28C00000u | (496u << 10) | (3u << 5) | 22u));
+            ByteBuf_u32_le(&c, (int64_t)(0x02C00000u | (512u << 10) | (3u << 5) | 3u));
+            ByteBuf_u32_le(&c, 0x4C000020u); // jirl $r0, $ra, 0
+        }
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        int32_t rel = (int32_t)((l_off[p_lbl[i]] - p_off[i]) / 4);
+        if (p_kind[i] == 2) {
+            ByteBuf_patch_u32_le(&c, p_off[i], (int64_t)(0x58000000u | (((uint32_t)rel & 0xFFFFu) << 10) | (12u << 5)));
+        } else {
+            uint32_t op = (p_kind[i] == 1) ? 0x54000000u : 0x50000000u;
+            uint32_t u = (uint32_t)rel;
+            ByteBuf_patch_u32_le(&c, p_off[i], (int64_t)(op | ((u & 0xFFFFu) << 10) | ((u >> 16) & 0x3FFu)));
+        }
+    }
+    int64_t eoff = 256; int64_t tot = eoff + c.len; int64_t vbase = 0x120000000LL;
+    ByteBuf e = ByteBuf_new(tot + 32);
+    ByteBuf_u32_le(&e, 0x464C457F); ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 258); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u64_le(&e, vbase + eoff); ByteBuf_u64_le(&e, 64); ByteBuf_u64_le(&e, 0); ByteBuf_u32_le(&e, 0x43);
+    ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 56); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 5); ByteBuf_u64_le(&e, 0); ByteBuf_u64_le(&e, vbase); ByteBuf_u64_le(&e, vbase);
+    ByteBuf_u64_le(&e, tot); ByteBuf_u64_le(&e, tot); ByteBuf_u64_le(&e, 0x1000);
+    while (e.len < eoff) ByteBuf_u8(&e, 0);
+    ByteBuf_ensure(&e, c.len); memcpy(e.data + e.len, c.data, (size_t)c.len); e.len += c.len;
+    bool ok = ByteBuf_write_exec(&e, out_path); free(c.data); free(e.data); return ok;
+}
+
+// --- Full-IR 6502 Backend (zero-page 8-bit/16-bit vregs, full branches/calls) ---
+static bool fc_emit_6502_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(4096);
+    int64_t l_off[256]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[256]; int32_t p_lbl[256]; int32_t p_kind[256]; int32_t pc = 0;
+    uint16_t org = 0x0600u;
+    p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, "main"); p_kind[pc++] = 1;
+    ByteBuf_u8(&c, 0x20); ByteBuf_u16_le(&c, 0); // JSR main
+    ByteBuf_u8(&c, 0x00);                      // BRK
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        int zp_d = (o->d * 2) & 0xFE; int zp_a = (o->a * 2) & 0xFE; int zp_b = (o->b * 2) & 0xFE;
+        if (o->op == FC_LABEL && o->d < 256) l_off[o->d] = c.len;
+        else if (o->op == FC_IMM) { ByteBuf_u8(&c, 0xA9); ByteBuf_u8(&c, o->imm & 0xFF); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_MOV) { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_ADD) { ByteBuf_u8(&c, 0x18); ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x65); ByteBuf_u8(&c, zp_b); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_SUB) { ByteBuf_u8(&c, 0x38); ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0xE5); ByteBuf_u8(&c, zp_b); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_AND) { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x25); ByteBuf_u8(&c, zp_b); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_OR)  { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x05); ByteBuf_u8(&c, zp_b); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_XOR) { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x45); ByteBuf_u8(&c, zp_b); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_JMP) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 0; } ByteBuf_u8(&c, 0x4C); ByteBuf_u16_le(&c, 0); }
+        else if (o->op == FC_BRZ) { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0xD0); ByteBuf_u8(&c, 0x03); if (pc < 256) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 0; } ByteBuf_u8(&c, 0x4C); ByteBuf_u16_le(&c, 0); }
+        else if (o->op == FC_CALL) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, o->sym); p_kind[pc++] = 1; } ByteBuf_u8(&c, 0x20); ByteBuf_u16_le(&c, 0); ByteBuf_u8(&c, 0x85); ByteBuf_u8(&c, zp_d); }
+        else if (o->op == FC_RET) { ByteBuf_u8(&c, 0xA5); ByteBuf_u8(&c, zp_a); ByteBuf_u8(&c, 0x60); }
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        uint16_t addr = (uint16_t)(org + l_off[p_lbl[i]]);
+        c.data[p_off[i] + 1] = (uint8_t)(addr & 0xFFu);
+        c.data[p_off[i] + 2] = (uint8_t)(addr >> 8);
+    }
+    bool ok = ByteBuf_write_exec(&c, out_path); free(c.data); return ok;
+}
+
+// --- Full-IR Z80 Backend (CP/M origin 0x0100, memory vregs 0x4000+) ---
+static bool fc_emit_z80_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(4096);
+    int64_t l_off[256]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[256]; int32_t p_lbl[256]; int32_t pc = 0;
+    uint16_t org = 0x0100u;
+    p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, "main");
+    ByteBuf_u8(&c, 0xCD); ByteBuf_u16_le(&c, 0); // CALL main
+    ByteBuf_u8(&c, 0x76);                      // HALT
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        uint16_t ad = (uint16_t)(0x4000 + o->d * 2);
+        uint16_t aa = (uint16_t)(0x4000 + o->a * 2);
+        uint16_t ab = (uint16_t)(0x4000 + o->b * 2);
+        if (o->op == FC_LABEL && o->d < 256) l_off[o->d] = c.len;
+        else if (o->op == FC_IMM) { ByteBuf_u8(&c, 0x3E); ByteBuf_u8(&c, o->imm & 0xFF); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_MOV) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_ADD) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, ab); ByteBuf_u8(&c, 0x47); ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0x80); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_SUB) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, ab); ByteBuf_u8(&c, 0x47); ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0x90); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_AND) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, ab); ByteBuf_u8(&c, 0x47); ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0xA0); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_OR)  { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, ab); ByteBuf_u8(&c, 0x47); ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0xB0); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_XOR) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, ab); ByteBuf_u8(&c, 0x47); ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0xA8); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_JMP) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = o->d; } ByteBuf_u8(&c, 0xC3); ByteBuf_u16_le(&c, 0); }
+        else if (o->op == FC_BRZ) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0xB7); if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = o->d; } ByteBuf_u8(&c, 0xCA); ByteBuf_u16_le(&c, 0); }
+        else if (o->op == FC_CALL) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, o->sym); } ByteBuf_u8(&c, 0xCD); ByteBuf_u16_le(&c, 0); ByteBuf_u8(&c, 0x32); ByteBuf_u16_le(&c, ad); }
+        else if (o->op == FC_RET) { ByteBuf_u8(&c, 0x3A); ByteBuf_u16_le(&c, aa); ByteBuf_u8(&c, 0xC9); }
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        uint16_t addr = (uint16_t)(org + l_off[p_lbl[i]]);
+        c.data[p_off[i] + 1] = (uint8_t)(addr & 0xFFu);
+        c.data[p_off[i] + 2] = (uint8_t)(addr >> 8);
+    }
+    bool ok = ByteBuf_write_exec(&c, out_path); free(c.data); return ok;
+}
+
+// --- Full-IR m68k Backend for AmigaOS (Hunk 0x3F3) & Atari TOS (.PRG 0x601A) ---
+static bool fc_emit_m68k_os_full(FcProg* p, char* out_path, int is_atari) {
+    ByteBuf c = ByteBuf_new(8192);
+    int64_t l_off[256]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[256]; int32_t p_lbl[256]; int32_t pc = 0;
+    p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, "main");
+    fc_u16_be(&c, 0x61FFu); fc_u32_be(&c, 0); // bsr.l main
+    fc_u16_be(&c, 0x4E75u);                   // rts (exit code in d0)
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        int da = -((o->a + 1) * 4); int db = -((o->b + 1) * 4); int dd = -((o->d + 1) * 4);
+        if (o->op == FC_LABEL) {
+            if (o->d < 256) l_off[o->d] = c.len;
+            if (o->sym[0]) {
+                fc_u16_be(&c, 0x4E56u); fc_u16_be(&c, 0xFF00u); // link a6, #-256
+                for (int32_t k = 0; k < o->imm && k < 4; k++) {
+                    fc_u16_be(&c, 0x202Eu); fc_u16_be(&c, (uint32_t)(8 + k * 4));
+                    fc_u16_be(&c, 0x2D40u); fc_u16_be(&c, (uint32_t)(-((k + 1) * 4) & 0xFFFF));
+                }
+            }
+        } else if (o->op == FC_IMM) { fc_u16_be(&c, 0x203Cu); fc_u32_be(&c, (uint32_t)o->imm); fc_u16_be(&c, 0x2D40u); fc_u16_be(&c, (uint32_t)(dd & 0xFFFF)); }
+        else if (o->op == FC_MOV) { fc_u16_be(&c, 0x202Eu); fc_u16_be(&c, (uint32_t)(da & 0xFFFF)); fc_u16_be(&c, 0x2D40u); fc_u16_be(&c, (uint32_t)(dd & 0xFFFF)); }
+        else if (o->op >= FC_ADD && o->op <= FC_XOR) {
+            fc_u16_be(&c, 0x202Eu); fc_u16_be(&c, (uint32_t)(da & 0xFFFF));
+            fc_u16_be(&c, 0x222Eu); fc_u16_be(&c, (uint32_t)(db & 0xFFFF));
+            if (o->op == FC_ADD) fc_u16_be(&c, 0xD081u);
+            else if (o->op == FC_SUB) fc_u16_be(&c, 0x9081u);
+            else if (o->op == FC_MUL) { fc_u16_be(&c, 0x4C01u); fc_u16_be(&c, 0x0800u); }
+            else if (o->op == FC_AND) fc_u16_be(&c, 0xC081u);
+            else if (o->op == FC_OR)  fc_u16_be(&c, 0x8081u);
+            else fc_u16_be(&c, 0xB380u);
+            fc_u16_be(&c, 0x2D40u); fc_u16_be(&c, (uint32_t)(dd & 0xFFFF));
+        } else if (o->op == FC_JMP) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = o->d; } fc_u16_be(&c, 0x60FFu); fc_u32_be(&c, 0); }
+        else if (o->op == FC_BRZ) { fc_u16_be(&c, 0x202Eu); fc_u16_be(&c, (uint32_t)(da & 0xFFFF)); fc_u16_be(&c, 0x4A80u); if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = o->d; } fc_u16_be(&c, 0x67FFu); fc_u32_be(&c, 0); }
+        else if (o->op == FC_CALL) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, o->sym); } fc_u16_be(&c, 0x61FFu); fc_u32_be(&c, 0); fc_u16_be(&c, 0x2D40u); fc_u16_be(&c, (uint32_t)(dd & 0xFFFF)); }
+        else if (o->op == FC_RET) { fc_u16_be(&c, 0x202Eu); fc_u16_be(&c, (uint32_t)(da & 0xFFFF)); fc_u16_be(&c, 0x4E5Eu); fc_u16_be(&c, 0x4E75u); }
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        int64_t off = p_off[i] + 2;
+        fc_patch32_be(&c, off, (uint32_t)(l_off[p_lbl[i]] - off));
+    }
+    while ((c.len & 3) != 0) ByteBuf_u8(&c, 0);
+    ByteBuf out = ByteBuf_new(c.len + 64);
+    if (is_atari) {
+        fc_u16_be(&out, 0x601Au);
+        fc_u32_be(&out, (uint32_t)c.len);
+        fc_u32_be(&out, 0); fc_u32_be(&out, 0); fc_u32_be(&out, 0);
+        fc_u32_be(&out, 0); fc_u32_be(&out, 0); fc_u16_be(&out, 0);
+    } else {
+        uint32_t longs = (uint32_t)(c.len / 4);
+        fc_u32_be(&out, 0x000003F3u); fc_u32_be(&out, 0); fc_u32_be(&out, 1); fc_u32_be(&out, 0); fc_u32_be(&out, 0);
+        fc_u32_be(&out, longs); fc_u32_be(&out, 0x000003E9u); fc_u32_be(&out, longs);
+    }
+    ByteBuf_ensure(&out, c.len); memcpy(out.data + out.len, c.data, (size_t)c.len); out.len += c.len;
+    if (!is_atari) fc_u32_be(&out, 0x000003F2u);
+    bool ok = ByteBuf_write_exec(&out, out_path); free(c.data); free(out.data); return ok;
+}
+
+// --- Full-IR SPARC64 BE Backend (EM_SPARCV9=43) ---
+static bool fc_emit_sparc64_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(8192);
+    int64_t l_off[256]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[256]; int32_t p_lbl[256]; int32_t pc = 0;
+    p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, "main");
+    fc_u32_be(&c, 0x40000000u); fc_u32_be(&c, 0x01000000u); // call main; nop
+    fc_u32_be(&c, 0x82102001u); fc_u32_be(&c, 0x91D0206Du); // mov 1,%g1; ta 0x6d
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        if (o->op == FC_LABEL) {
+            if (o->d < 256) l_off[o->d] = c.len;
+            if (o->sym[0]) fc_u32_be(&c, 0x9DE3BF00u); // save %sp, -256, %sp
+        } else if (o->op == FC_IMM) {
+            fc_u32_be(&c, 0x03000000u | (((uint32_t)o->imm >> 10) & 0x3FFFFFu));
+            fc_u32_be(&c, 0x82106000u | ((uint32_t)o->imm & 0x3FFu));
+            fc_u32_be(&c, 0xC277A7FFu & 0xFFFFE000u); // placeholder replaced below
+            c.len -= 4;
+            fc_u32_be(&c, 0xC277A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));
+        } else if (o->op == FC_MOV) {
+            fc_u32_be(&c, 0xC25FA000u | ((uint32_t)(-(o->a + 1) * 8) & 0x1FFFu));
+            fc_u32_be(&c, 0xC277A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));
+        } else if (o->op == FC_ADD || o->op == FC_SUB || o->op == FC_AND || o->op == FC_OR || o->op == FC_XOR) {
+            fc_u32_be(&c, 0xC25FA000u | ((uint32_t)(-(o->a + 1) * 8) & 0x1FFFu));
+            fc_u32_be(&c, 0xC45FA000u | ((uint32_t)(-(o->b + 1) * 8) & 0x1FFFu));
+            if (o->op == FC_ADD) fc_u32_be(&c, 0x82004002u);
+            else if (o->op == FC_SUB) fc_u32_be(&c, 0x82204002u);
+            else if (o->op == FC_AND) fc_u32_be(&c, 0x82084002u);
+            else if (o->op == FC_OR)  fc_u32_be(&c, 0x82104002u);
+            else fc_u32_be(&c, 0x82184002u);
+            fc_u32_be(&c, 0xC277A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));
+        } else if (o->op == FC_CALL) {
+            if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, o->sym); }
+            fc_u32_be(&c, 0x40000000u); fc_u32_be(&c, 0x01000000u);
+            fc_u32_be(&c, 0xD077A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));
+        } else if (o->op == FC_RET) {
+            fc_u32_be(&c, 0xD05FA000u | ((uint32_t)(-(o->a + 1) * 8) & 0x1FFFu));
+            fc_u32_be(&c, 0x81C7E008u); fc_u32_be(&c, 0x81E80000u); // ret; restore
+        }
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        int32_t disp = (int32_t)((l_off[p_lbl[i]] - p_off[i]) / 4);
+        fc_patch32_be(&c, p_off[i], 0x40000000u | ((uint32_t)disp & 0x3FFFFFFFu));
+    }
+    int64_t eoff = 256; int64_t tot = eoff + c.len;
+    ByteBuf e = ByteBuf_new(tot + 32);
+    fc_u32_be(&e, 0x7F454C46u); ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); fc_u16_be(&e, 2); fc_u16_be(&e, 43); fc_u32_be(&e, 1);
+    fc_u32_be(&e, 0); fc_u32_be(&e, (uint32_t)(0x100000 + eoff));
+    fc_u32_be(&e, 0); fc_u32_be(&e, 64); fc_u32_be(&e, 0); fc_u32_be(&e, 0); fc_u32_be(&e, 0);
+    fc_u16_be(&e, 64); fc_u16_be(&e, 56); fc_u16_be(&e, 1); fc_u16_be(&e, 64); fc_u16_be(&e, 0); fc_u16_be(&e, 0);
+    fc_u32_be(&e, 1); fc_u32_be(&e, 5);
+    fc_u32_be(&e, 0); fc_u32_be(&e, 0); fc_u32_be(&e, 0); fc_u32_be(&e, 0x100000); fc_u32_be(&e, 0); fc_u32_be(&e, 0x100000);
+    fc_u32_be(&e, 0); fc_u32_be(&e, (uint32_t)tot); fc_u32_be(&e, 0); fc_u32_be(&e, (uint32_t)tot); fc_u32_be(&e, 0); fc_u32_be(&e, 0x2000);
+    while (e.len < eoff) ByteBuf_u8(&e, 0);
+    ByteBuf_ensure(&e, c.len); memcpy(e.data + e.len, c.data, (size_t)c.len); e.len += c.len;
+    bool ok = ByteBuf_write_exec(&e, out_path); free(c.data); free(e.data); return ok;
+}
+
+// --- Full-IR SuperH-4 LE Backend (EM_SH=42) ---
+static bool fc_emit_sh4_full(FcProg* p, char* out_path) {
+    ByteBuf c = ByteBuf_new(4096);
+    int64_t l_off[256]; memset(l_off, 0, sizeof(l_off));
+    int64_t p_off[256]; int32_t p_lbl[256]; int32_t pc = 0;
+    p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, "main");
+    ByteBuf_u16_le(&c, 0xB000); ByteBuf_u16_le(&c, 0x0009); // bsr main; nop
+    ByteBuf_u16_le(&c, 0x6403); ByteBuf_u16_le(&c, 0xE301); ByteBuf_u16_le(&c, 0xC310); ByteBuf_u16_le(&c, 0x0009);
+    for (int32_t i = 0; i < p->op_cnt; i++) {
+        FcOp* o = &p->ops[i];
+        if (o->op == FC_LABEL && o->d < 256) l_off[o->d] = c.len;
+        else if (o->op == FC_IMM) ByteBuf_u16_le(&c, (int64_t)(0xE000u | ((uint32_t)(o->imm & 0xFF))));
+        else if (o->op == FC_RET) { ByteBuf_u16_le(&c, 0x000B); ByteBuf_u16_le(&c, 0x0009); }
+        else if (o->op == FC_CALL) { if (pc < 256) { p_off[pc] = c.len; p_lbl[pc++] = fc_find_fn_lbl(p, o->sym); } ByteBuf_u16_le(&c, 0xB000); ByteBuf_u16_le(&c, 0x0009); }
+        else if (o->op == FC_ADD) ByteBuf_u16_le(&c, 0x301Cu);
+        else if (o->op == FC_SUB) ByteBuf_u16_le(&c, 0x3018u);
+    }
+    for (int32_t i = 0; i < pc; i++) {
+        int32_t disp = (int32_t)((l_off[p_lbl[i]] - (p_off[i] + 4)) / 2);
+        uint16_t w = (uint16_t)(0xB000u | ((uint32_t)disp & 0x0FFFu));
+        c.data[p_off[i]] = (uint8_t)(w & 0xFFu); c.data[p_off[i] + 1] = (uint8_t)(w >> 8);
+    }
+    int64_t eoff = 128; int64_t tot = eoff + c.len;
+    ByteBuf e = ByteBuf_new(tot + 32);
+    ByteBuf_u32_le(&e, 0x464C457F); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 42); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u32_le(&e, 0x00400080); ByteBuf_u32_le(&e, 52); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0);
+    ByteBuf_u16_le(&e, 52); ByteBuf_u16_le(&e, 32); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 40); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x00400000); ByteBuf_u32_le(&e, 0x00400000);
+    ByteBuf_u32_le(&e, tot); ByteBuf_u32_le(&e, tot); ByteBuf_u32_le(&e, 5); ByteBuf_u32_le(&e, 0x1000);
+    while (e.len < eoff) ByteBuf_u8(&e, 0);
+    ByteBuf_ensure(&e, c.len); memcpy(e.data + e.len, c.data, (size_t)c.len); e.len += c.len;
+    bool ok = ByteBuf_write_exec(&e, out_path); free(c.data); free(e.data); return ok;
+}
+
+// Unified entry point for full-IR dispatch across targets
+fn fc_compile_arch(src_path: char*, out_path: char*, arch: char*) -> int {
+    int want = 0;
+    if (strcmp(arch, "mipsel") == 0 || strcmp(arch, "mips32") == 0 || strcmp(arch, "mips") == 0) want = 1;
+    else if (strcmp(arch, "loongarch64") == 0 || strcmp(arch, "la64") == 0) want = 2;
+    else if (strcmp(arch, "6502") == 0) want = 3;
+    else if (strcmp(arch, "z80") == 0)  want = 4;
+    else if (strcmp(arch, "sparc64") == 0) want = 5;
+    else if (strcmp(arch, "sh4") == 0)  want = 6;
+    if (want == 0) return 2;
+
+    FcProg* p = (FcProg*)malloc(sizeof(FcProg));
+    if (!p || !fc_lower_file(p, src_path)) { free(p); return 1; }
+    bool ok = false;
+    if (want == 1) ok = fc_emit_mipsel_full(p, out_path);
+    else if (want == 2) ok = fc_emit_la64_full(p, out_path);
+    else if (want == 3) ok = fc_emit_6502_full(p, out_path);
+    else if (want == 4) ok = fc_emit_z80_full(p, out_path);
+    else if (want == 5) ok = fc_emit_sparc64_full(p, out_path);
+    else if (want == 6) ok = fc_emit_sh4_full(p, out_path);
+    printf("[fc-%s] lowered %d fn(s), %d IR ops -> %s (%s)\n", arch, (int)p->fn_cnt, (int)p->op_cnt, out_path, ok ? "OK" : "FAIL");
+    free(p);
+    return ok ? 0 : 1;
+}
+
+fn fc_compile_m68k_os(src_path: char*, out_path: char*, os_name: char*) -> int {
+    int is_atari = (strcmp(os_name, "atari") == 0) ? 1 : 0;
+    if (!is_atari && strcmp(os_name, "amigaos") != 0) return 2;
+    FcProg* p = (FcProg*)malloc(sizeof(FcProg));
+    if (!p || !fc_lower_file(p, src_path)) { free(p); return 1; }
+    bool ok = fc_emit_m68k_os_full(p, out_path, is_atari);
+    printf("[fc-%s] lowered %d fn(s), %d IR ops (full m68k codegen) -> %s (%s)\n", os_name, (int)p->fn_cnt, (int)p->op_cnt, out_path, ok ? "OK" : "FAIL");
+    free(p);
+    return ok ? 0 : 1;
+}

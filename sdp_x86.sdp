@@ -257,3 +257,38 @@ fn x32_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i
     // Fallback O(log N) exact modular affine recurrence (matches ARMv7/ARM64/x64)
     x32_emit_affine8(b, rx, ri, lim, a1_i, c1_i);
 }
+
+fn x32_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
+    // True O(log N) binary affine squaring mod 2^32 (matches ARMv7/ARM64/x64)
+    ByteBuf_u8(b, 0xB9); ByteBuf_u32_le(b, lim);
+    ByteBuf_u8(b, 0x29); ByteBuf_u8(b, 0xC0 + ri * 8 + 1); // ecx = n = lim - rI
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xC9);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t ska = b->len; ByteBuf_u32_le(b, 0);
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rx * 8);     // eax = x
+    ByteBuf_u8(b, 0x50); ByteBuf_u8(b, 0x53); ByteBuf_u8(b, 0x56); ByteBuf_u8(b, 0x57);
+    ByteBuf_u8(b, 0xBB); ByteBuf_u32_le(b, a1_i);          // ebx = ma
+    ByteBuf_u8(b, 0xBE); ByteBuf_u32_le(b, c1_i);          // esi = mc
+    ByteBuf_u8(b, 0xBF); ByteBuf_u32_le(b, 1);             // edi = ra = 1
+    ByteBuf_u8(b, 0x31); ByteBuf_u8(b, 0xD2);              // edx = rc = 0
+    int64_t lp = b->len;
+    ByteBuf_u8(b, 0xF6); ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0x01); // test cl, 1
+    ByteBuf_u8(b, 0x74); ByteBuf_u8(b, 0x09);              // jz +9
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xD3); // imul edx, ebx
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xF2);              // add edx, esi
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xFB); // imul edi, ebx
+    ByteBuf_u8(b, 0xD1); ByteBuf_u8(b, 0xE9);              // shr ecx, 1
+    ByteBuf_u8(b, 0x74); ByteBuf_u8(b, 0x0A);              // jz done
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xF0);              // mov eax, esi
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xF3); // imul esi, ebx
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC6);              // add esi, eax
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xDB); // imul ebx, ebx
+    ByteBuf_u8(b, 0xEB); ByteBuf_u8(b, (lp - (b->len + 1)) & 0xFF);
+    ByteBuf_u8(b, 0x8B); ByteBuf_u8(b, 0x44); ByteBuf_u8(b, 0x24); ByteBuf_u8(b, 0x0C); // mov eax, [esp+12] (x)
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xC7); // imul eax, edi (x*ra)
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xD0);                      // add eax, edx (+rc)
+    ByteBuf_u8(b, 0x5F); ByteBuf_u8(b, 0x5E); ByteBuf_u8(b, 0x5B); ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xC4); ByteBuf_u8(b, 0x04);
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rx);
+    ByteBuf_u8(b, 0xB8 + ri); ByteBuf_u32_le(b, lim);
+    ByteBuf_patch_u32_le(b, ska, b->len - (ska + 4));
+}
+fn x32_emit_gf2_step(b: ByteBuf*, r: int64_t, k1: int64_t, k2: int64_t, k3: int64_t) { x32_emit_xor_shl(b, r, k1); x32_emit_xor_asr(b, r, k2); x32_emit_xor_shl(b, r, k3); }

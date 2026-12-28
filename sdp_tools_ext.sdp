@@ -1,0 +1,65 @@
+// Compiler Tooling Extensions (sdp_tools_ext.sdp): lint (-Wall), sign/verify, lsp
+
+import sdp_std;
+
+static uint64_t tx_fnv64(const uint8_t* data, int64_t len, uint64_t seed) {
+    uint64_t h = seed;
+    for (int64_t i = 0; i < len; i++) { h ^= (uint64_t)data[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+fn tx_lint_file(path: char*) -> int {
+    FILE* f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "lint: cannot open '%s'\n", path); return 1; }
+    char line[1024]; int ln = 0; int warns = 0; int braces = 0;
+    while (fgets(line, sizeof(line), f)) {
+        ln++;
+        if (strstr(line, "strstr(")) continue;
+        if (strstr(line, "popen(") || strstr(line, "gets(")) {
+            printf("%s:%d: warning: potentially unsafe shell/input call\n", path, ln); warns++;
+        }
+        if (strstr(line, "TODO") || strstr(line, "FIXME")) {
+            printf("%s:%d: note: unresolved TODO/FIXME\n", path, ln);
+        }
+        for (int i = 0; line[i]; i++) {
+            if (line[i] == 123) braces++;
+            else if (line[i] == 125) braces--;
+        }
+    }
+    fclose(f);
+    if (braces != 0) { printf("%s: warning: brace balance mismatch (%d)\n", path, braces); warns++; }
+    printf("lint: %s checked (%d warning(s))\n", path, warns);
+    return 0;
+}
+
+fn tx_sign_file(path: char*, key_str: char*) -> int {
+    FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "sign: cannot open '%s'\n", path); return 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t* raw = (uint8_t*)malloc((size_t)sz + 1); if (!raw) { fclose(f); return 1; }
+    fread(raw, 1, (size_t)sz, f); fclose(f);
+    uint64_t ks = tx_fnv64((const uint8_t*)key_str, (int64_t)strlen(key_str), 14695981039346656037ULL);
+    uint64_t h1 = tx_fnv64(raw, (int64_t)sz, ks);
+    uint64_t h2 = tx_fnv64(raw, (int64_t)sz, ks ^ 0x9E3779B97F4A7C15ULL);
+    free(raw);
+    printf("sig(%s): %016llx%016llx (%ld bytes)\n", path, (unsigned long long)h1, (unsigned long long)h2, sz);
+    return 0;
+}
+
+// Minimal JSON-RPC LSP stdio responder (supports initialize / completion / shutdown)
+fn tx_lsp_stdio(void) -> int {
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), stdin)) {
+        if (strstr(buf, "\"initialize\"")) {
+            const char* body = "\x7b\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\x7b\"capabilities\":\x7b\"completionProvider\":\x7b\x7d,\"documentSymbolProvider\":true\x7d\x7d\x7d";
+            printf("Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+            fflush(stdout);
+        } else if (strstr(buf, "\"textDocument/completion\"")) {
+            const char* body = "\x7b\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[\x7b\"label\":\"fn\"\x7d,\x7b\"label\":\"let\"\x7d,\x7b\"label\":\"struct\"\x7d,\x7b\"label\":\"say\"\x7d,\x7b\"label\":\"arena_alloc\"\x7d]\x7d";
+            printf("Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+            fflush(stdout);
+        } else if (strstr(buf, "\"shutdown\"") || strstr(buf, "\"exit\"")) {
+            break;
+        }
+    }
+    return 0;
+}

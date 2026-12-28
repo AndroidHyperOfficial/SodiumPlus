@@ -528,11 +528,16 @@ impl ByteBuf {
     }
 
     fn write_exec(self, path: char*) -> bool {
-        unlink(path); FILE* f = fopen(path, "wb");
-        if (!f) return false;
-        fwrite(self.data, 1, (size_t)self.len, f);
-        fclose(f);
-        chmod(path, 0755);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (fd < 0) { unlink(path); fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755); }
+        if (fd < 0) return false;
+        int64_t off = 0;
+        while (off < self.len) {
+            ssize_t w = write(fd, self.data + off, (size_t)(self.len - off));
+            if (w <= 0) { close(fd); return false; }
+            off += (int64_t)w;
+        }
+        close(fd);
         return true;
     }
 }

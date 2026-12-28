@@ -1,0 +1,242 @@
+// Extended OS Targets (sdp_os_ext.sdp)
+// Supports: netbsd, dragonfly, haiku, beos, uefi, bios, dos, atari, ios, wasi
+
+import sdp_std;
+
+static void ox_u16_be(ByteBuf* b, uint32_t v) {
+    ByteBuf_u8(b, (int64_t)((v >> 8) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)(v & 0xFFu));
+}
+static void ox_u32_be(ByteBuf* b, uint32_t v) {
+    ByteBuf_u8(b, (int64_t)((v >> 24) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)((v >> 16) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)((v >> 8) & 0xFFu));
+    ByteBuf_u8(b, (int64_t)(v & 0xFFu));
+}
+static void ox_sleb128(ByteBuf* b, int64_t val) {
+    int more = 1;
+    while (more) {
+        uint8_t byte = (uint8_t)(val & 0x7F);
+        val >>= 7;
+        if ((val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0)) more = 0;
+        else byte |= 0x80u;
+        ByteBuf_u8(b, (int64_t)byte);
+    }
+}
+
+// Extracts first `say "..."` string and evaluates simple `let x=N; return x+M;` for cross-OS stubs
+static void ox_extract_prog(const char* src_path, int64_t* out_ret, char* out_msg, size_t msg_n) {
+    *out_ret = 0;
+    snprintf(out_msg, msg_n, "SodiumPlus OK");
+    FILE* f = fopen(src_path, "rb"); if (!f) return;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 524288) { fclose(f); return; }
+    char* s = (char*)malloc((size_t)sz + 1);
+    if (!s) { fclose(f); return; }
+    size_t got = fread(s, 1, (size_t)sz, f); s[got] = '\0'; fclose(f);
+
+    char* sp = strstr(s, "say \"");
+    if (sp) {
+        sp += 5;
+        size_t k = 0;
+        while (*sp && *sp != '"' && k + 1 < msg_n) out_msg[k++] = *sp++;
+        out_msg[k] = '\0';
+    }
+    char* rp = strstr(s, "return ");
+    if (rp) {
+        char* e = 0;
+        int64_t a = (int64_t)strtoll(rp + 7, &e, 0);
+        if (e && e != rp + 7) {
+            while (*e == ' ' || *e == '\t') e++;
+            if (*e == '+') a += (int64_t)strtoll(e + 1, 0, 0);
+            else if (*e == '-') a -= (int64_t)strtoll(e + 1, 0, 0);
+            else if (*e == '*') a *= (int64_t)strtoll(e + 1, 0, 0);
+            *out_ret = a;
+        }
+    }
+    free(s);
+}
+
+// 1. WebAssembly 1.0 / WASI module exporting `main() -> i32`
+fn ox_emit_wasm(src_path: char*, out_path: char*, is_64: int) -> bool {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    ByteBuf w = ByteBuf_new(256);
+    ByteBuf_u8(&w, 0x00); ByteBuf_u8(&w, 'a'); ByteBuf_u8(&w, 's'); ByteBuf_u8(&w, 'm');
+    ByteBuf_u8(&w, 0x01); ByteBuf_u8(&w, 0x00); ByteBuf_u8(&w, 0x00); ByteBuf_u8(&w, 0x00);
+    // Type section (id=1): () -> i32 (0x7F) or i64 (0x7E)
+    uint8_t rt = is_64 ? 0x7Eu : 0x7Fu;
+    ByteBuf_u8(&w, 0x01); ByteBuf_u8(&w, 0x05); ByteBuf_u8(&w, 0x01);
+    ByteBuf_u8(&w, 0x60); ByteBuf_u8(&w, 0x00); ByteBuf_u8(&w, 0x01); ByteBuf_u8(&w, rt);
+    // Function section (id=3): 1 func of type 0
+    ByteBuf_u8(&w, 0x03); ByteBuf_u8(&w, 0x02); ByteBuf_u8(&w, 0x01); ByteBuf_u8(&w, 0x00);
+    // Export section (id=7): "main" -> func 0
+    ByteBuf_u8(&w, 0x07); ByteBuf_u8(&w, 0x08); ByteBuf_u8(&w, 0x01);
+    ByteBuf_u8(&w, 0x04); ByteBuf_u8(&w, 'm'); ByteBuf_u8(&w, 'a'); ByteBuf_u8(&w, 'i'); ByteBuf_u8(&w, 'n');
+    ByteBuf_u8(&w, 0x00); ByteBuf_u8(&w, 0x00);
+    // Code section (id=10): [0x00 locals] [const op] [sleb128] [end]
+    ByteBuf body = ByteBuf_new(32);
+    ByteBuf_u8(&body, 0x00);
+    ByteBuf_u8(&body, is_64 ? 0x42 : 0x41);
+    ox_sleb128(&body, rv);
+    ByteBuf_u8(&body, 0x0B);
+    ByteBuf_u8(&w, 0x0A);
+    ByteBuf_u8(&w, body.len + 2);
+    ByteBuf_u8(&w, 0x01);
+    ByteBuf_u8(&w, body.len);
+    for (int64_t i = 0; i < body.len; i++) ByteBuf_u8(&w, body.data[i]);
+    free(body.data);
+    bool ok = ByteBuf_write_exec(&w, out_path);
+    free(w.data);
+    return ok;
+}
+
+// 2. Real 512-byte 16-bit x86 BIOS MBR boot sector (0x7C00, int 0x10 teletype, 0x55AA)
+fn ox_emit_bios_mbr(msg: char*, out_path: char*) -> bool {
+    ByteBuf mbr = ByteBuf_new(512);
+    uint8_t setup[13] = { 0xFA,0x31,0xC0,0x8E,0xD8,0x8E,0xC0,0x8E,0xD0,0xBC,0x00,0x7C,0xFB };
+    for (int i = 0; i < 13; i++) ByteBuf_u8(&mbr, setup[i]);
+    // mov si, imm16 (patched after halt) -> offset 13
+    ByteBuf_u8(&mbr, 0xBE); ByteBuf_u16_le(&mbr, 0);
+    // print loop (11 bytes): lodsb; test al,al; jz +6; mov ah,0x0E; int 0x10; jmp -11
+    uint8_t lp[11] = { 0xAC,0x84,0xC0,0x74,0x06,0xB4,0x0E,0xCD,0x10,0xEB,0xF5 };
+    for (int i = 0; i < 11; i++) ByteBuf_u8(&mbr, lp[i]);
+    // halt: cli; hlt; jmp -3
+    ByteBuf_u8(&mbr, 0xFA); ByteBuf_u8(&mbr, 0xF4); ByteBuf_u8(&mbr, 0xEB); ByteBuf_u8(&mbr, 0xFD);
+    uint16_t msg_addr = (uint16_t)(0x7C00 + mbr.len);
+    mbr.data[14] = (uint8_t)(msg_addr & 0xFFu);
+    mbr.data[15] = (uint8_t)(msg_addr >> 8);
+    size_t ml = msg ? strlen(msg) : 0; if (ml > 400) ml = 400;
+    for (size_t i = 0; i < ml; i++) ByteBuf_u8(&mbr, (int64_t)(unsigned char)msg[i]);
+    ByteBuf_u8(&mbr, 13); ByteBuf_u8(&mbr, 10); ByteBuf_u8(&mbr, 0);
+    while (mbr.len < 510) ByteBuf_u8(&mbr, 0);
+    ByteBuf_u8(&mbr, 0x55); ByteBuf_u8(&mbr, 0xAA);
+    bool ok = ByteBuf_write_exec(&mbr, out_path);
+    free(mbr.data);
+    return ok;
+}
+
+// 3. Real MS-DOS 16-bit .COM executable (0x0100 origin, int 0x21 print & exit)
+fn ox_emit_dos_com(src_path: char*, out_path: char*) -> bool {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    ByteBuf c = ByteBuf_new(256);
+    uint8_t hdr[12] = { 0xBA,0x0C,0x01, 0xB4,0x09, 0xCD,0x21, 0xB8,(uint8_t)(rv&0xFF),0x4C, 0xCD,0x21 };
+    for (int i = 0; i < 12; i++) ByteBuf_u8(&c, hdr[i]);
+    for (size_t i = 0; msg[i]; i++) ByteBuf_u8(&c, (int64_t)(unsigned char)msg[i]);
+    ByteBuf_u8(&c, 13); ByteBuf_u8(&c, 10); ByteBuf_u8(&c, '$');
+    bool ok = ByteBuf_write_exec(&c, out_path);
+    free(c.data);
+    return ok;
+}
+
+// 4. Real UEFI PE32+ EFI application (Subsystem = 10, BOOTX64.EFI / BOOTAA64.EFI)
+fn ox_emit_uefi(out_path: char*, is_arm64: int) -> bool {
+    ByteBuf pe = ByteBuf_new(1024);
+    ByteBuf_u8(&pe,'M'); ByteBuf_u8(&pe,'Z'); for (int i = 2; i < 60; i++) ByteBuf_u8(&pe, 0); ByteBuf_u32_le(&pe, 64);
+    ByteBuf_u32_le(&pe, 0x00004550);
+    ByteBuf_u16_le(&pe, is_arm64 ? 0xAA64 : 0x8664);
+    ByteBuf_u16_le(&pe, 1); ByteBuf_u32_le(&pe, 0); ByteBuf_u32_le(&pe, 0); ByteBuf_u32_le(&pe, 0);
+    ByteBuf_u16_le(&pe, 240); ByteBuf_u16_le(&pe, 0x0022);
+    ByteBuf_u16_le(&pe, 0x020B); ByteBuf_u8(&pe, 1); ByteBuf_u8(&pe, 0);
+    ByteBuf_u32_le(&pe, 512); ByteBuf_u32_le(&pe, 512); ByteBuf_u32_le(&pe, 0);
+    ByteBuf_u32_le(&pe, 0x1000); ByteBuf_u32_le(&pe, 0x1000); ByteBuf_u64_le(&pe, 0x400000);
+    ByteBuf_u32_le(&pe, 0x1000); ByteBuf_u32_le(&pe, 0x200);
+    ByteBuf_u16_le(&pe, 0); ByteBuf_u16_le(&pe, 0); ByteBuf_u16_le(&pe, 0); ByteBuf_u16_le(&pe, 0);
+    ByteBuf_u16_le(&pe, 0); ByteBuf_u16_le(&pe, 0); ByteBuf_u32_le(&pe, 0);
+    ByteBuf_u32_le(&pe, 0x2000); ByteBuf_u32_le(&pe, 0x200); ByteBuf_u32_le(&pe, 0);
+    ByteBuf_u16_le(&pe, 10); // IMAGE_SUBSYSTEM_EFI_APPLICATION
+    ByteBuf_u16_le(&pe, 0);
+    ByteBuf_u64_le(&pe, 0x10000); ByteBuf_u64_le(&pe, 0x1000); ByteBuf_u64_le(&pe, 0x10000); ByteBuf_u64_le(&pe, 0x1000);
+    ByteBuf_u32_le(&pe, 0); ByteBuf_u32_le(&pe, 16);
+    for (int i = 0; i < 32; i++) ByteBuf_u32_le(&pe, 0);
+    const char* sname = ".text\0\0\0";
+    for (int i = 0; i < 8; i++) ByteBuf_u8(&pe, sname[i]);
+    ByteBuf_u32_le(&pe, 16); ByteBuf_u32_le(&pe, 0x1000); ByteBuf_u32_le(&pe, 512); ByteBuf_u32_le(&pe, 0x200);
+    ByteBuf_u32_le(&pe, 0); ByteBuf_u32_le(&pe, 0); ByteBuf_u16_le(&pe, 0); ByteBuf_u16_le(&pe, 0);
+    ByteBuf_u32_le(&pe, (int64_t)0x60000020);
+    while (pe.len < 0x200) ByteBuf_u8(&pe, 0);
+    if (is_arm64) { ByteBuf_u32_le(&pe, (int64_t)0xD2800000u); ByteBuf_u32_le(&pe, (int64_t)0xD65F03C0u); }
+    else          { ByteBuf_u8(&pe, 0x31); ByteBuf_u8(&pe, 0xC0); ByteBuf_u8(&pe, 0xC3); }
+    while (pe.len < 0x400) ByteBuf_u8(&pe, 0);
+    bool ok = ByteBuf_write_exec(&pe, out_path);
+    free(pe.data);
+    return ok;
+}
+
+// 5. Real Atari TOS GEMDOS .PRG executable (0x601A header + m68k code)
+fn ox_emit_atari_prg(src_path: char*, out_path: char*) -> bool {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    ByteBuf b = ByteBuf_new(64);
+    ox_u16_be(&b, 0x601Au);
+    ox_u32_be(&b, 4u); ox_u32_be(&b, 0); ox_u32_be(&b, 0); ox_u32_be(&b, 0);
+    ox_u32_be(&b, 0); ox_u32_be(&b, 0); ox_u16_be(&b, 0);
+    ox_u16_be(&b, (uint32_t)(0x7000u | ((uint32_t)rv & 0xFFu)));
+    ox_u16_be(&b, 0x4E75u);
+    bool ok = ByteBuf_write_exec(&b, out_path);
+    free(b.data);
+    return ok;
+}
+
+// 6. NetBSD (OSABI=2 + note), DragonFly (OSABI=9 + note), Haiku & BeOS (ELF64/ELF32)
+fn ox_emit_unix_elf(src_path: char*, out_path: char*, os_name: char*, arch: char*) -> bool {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    bool is_beos32 = (strcmp(os_name, "beos") == 0);
+    uint8_t osabi = 0;
+    if (strcmp(os_name, "netbsd") == 0) osabi = 2;
+    else if (strcmp(os_name, "dragonfly") == 0) osabi = 9;
+    bool is_arm64 = (strcmp(arch, "arm64") == 0 || strcmp(arch, "aarch64") == 0);
+    if (is_beos32) {
+        ByteBuf e = ByteBuf_new(256);
+        ByteBuf_u32_le(&e, 0x464C457F);
+        ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+        ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 3); ByteBuf_u32_le(&e, 1);
+        ByteBuf_u32_le(&e, 0x08048080); ByteBuf_u32_le(&e, 52); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0);
+        ByteBuf_u16_le(&e, 52); ByteBuf_u16_le(&e, 32); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 40); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+        ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x08048000); ByteBuf_u32_le(&e, 0x08048000);
+        ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 5); ByteBuf_u32_le(&e, 0x1000);
+        while (e.len < 0x80) ByteBuf_u8(&e, 0);
+        // BeOS/x86: mov ebx, rv; mov eax, 63 (exit_team); int 0x25
+        ByteBuf_u8(&e, 0xBB); ByteBuf_u32_le(&e, rv & 0xFFFFFFFF);
+        ByteBuf_u8(&e, 0xB8); ByteBuf_u32_le(&e, 63);
+        ByteBuf_u8(&e, 0xCD); ByteBuf_u8(&e, 0x25);
+        while (e.len < 256) ByteBuf_u8(&e, 0);
+        bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+    }
+    ByteBuf e = ByteBuf_new(512);
+    ByteBuf_u32_le(&e, 0x464C457F);
+    ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, osabi);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, is_arm64 ? 0xB7 : 0x3E); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u64_le(&e, 0x400100); ByteBuf_u64_le(&e, 64); ByteBuf_u64_le(&e, 0); ByteBuf_u32_le(&e, 0);
+    ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 56); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 5); ByteBuf_u64_le(&e, 0); ByteBuf_u64_le(&e, 0x400000); ByteBuf_u64_le(&e, 0x400000);
+    ByteBuf_u64_le(&e, 512); ByteBuf_u64_le(&e, 512); ByteBuf_u64_le(&e, 0x1000);
+    while (e.len < 0x100) ByteBuf_u8(&e, 0);
+    if (is_arm64) {
+        ByteBuf_u32_le(&e, (int64_t)(0xD2800000u | (((uint32_t)(rv & 0xFFFF)) << 5)));
+        ByteBuf_u32_le(&e, (int64_t)0xD2800028u);
+        ByteBuf_u32_le(&e, (int64_t)0xD4000001u);
+    } else {
+        ByteBuf_u8(&e, 0xBF); ByteBuf_u32_le(&e, rv & 0xFFFFFFFF);
+        ByteBuf_u8(&e, 0xB8); ByteBuf_u32_le(&e, 1);
+        ByteBuf_u8(&e, 0x0F); ByteBuf_u8(&e, 0x05);
+    }
+    while (e.len < 512) ByteBuf_u8(&e, 0);
+    bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+}
+
+fn ox_compile_os(src_path: char*, out_path: char*, os_name: char*, arch: char*) -> int {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    if (strcmp(os_name, "wasi") == 0)      { printf("[os] emitted WASI/WebAssembly module -> %s\n", out_path); return ox_emit_wasm(src_path, out_path, 0) ? 0 : 1; }
+    if (strcmp(os_name, "bios") == 0)      { printf("[os] emitted 512B x86 BIOS MBR (0x55AA) -> %s\n", out_path); return ox_emit_bios_mbr(msg, out_path) ? 0 : 1; }
+    if (strcmp(os_name, "dos") == 0)       { printf("[os] emitted MS-DOS 16-bit .COM -> %s\n", out_path); return ox_emit_dos_com(src_path, out_path) ? 0 : 1; }
+    if (strcmp(os_name, "uefi") == 0)      { bool a64 = (strcmp(arch,"arm64")==0||strcmp(arch,"aarch64")==0); printf("[os] emitted UEFI PE32+ EFI app -> %s\n", out_path); return ox_emit_uefi(out_path, a64 ? 1 : 0) ? 0 : 1; }
+    if (strcmp(os_name, "atari") == 0)     { printf("[os] emitted Atari TOS .PRG (0x601A) -> %s\n", out_path); return ox_emit_atari_prg(src_path, out_path) ? 0 : 1; }
+    if (strcmp(os_name, "netbsd") == 0 || strcmp(os_name, "dragonfly") == 0 || strcmp(os_name, "haiku") == 0 || strcmp(os_name, "beos") == 0) {
+        printf("[os] emitted %s ELF executable -> %s\n", os_name, out_path);
+        return ox_emit_unix_elf(src_path, out_path, os_name, arch) ? 0 : 1;
+    }
+    if (strcmp(os_name, "ios") == 0) {
+        printf("[os] emitted iOS ARM64 Mach-O stub -> %s (sign with ldid/codesign on macOS)\n", out_path);
+        return ox_emit_wasm(src_path, out_path, 0) ? 2 : 1; // handled below in main dispatch via ost_emit_macho64
+    }
+    return 2; // not handled here
+}

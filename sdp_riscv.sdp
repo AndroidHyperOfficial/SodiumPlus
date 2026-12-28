@@ -186,3 +186,24 @@ fn rv_compile_file(src_path: char*, out_path: char*, is_64: bool) -> bool {
 fn rv_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {
     rv_emit_affine8(b, rx, ri, lim, a1, c1);
 }
+
+fn rv_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {
+    // True O(log N) binary affine squaring (x5=n, x6=ma, x7=mc, x28=ra, x29=rc, x30=tmp)
+    rv_imm32(b, 30, lim); rv_sub(b, 5, 30, ri);
+    int64_t ska = rv_bcc(b, 5, 0, 5, 0);
+    rv_imm32(b, 6, a1); rv_imm32(b, 7, c1); rv_imm32(b, 28, 1); rv_imm32(b, 29, 0);
+    int64_t lp = b->len;
+    rv_andi(b, 30, 5, 1);
+    int64_t skm = rv_bcc(b, 0, 30, 0, 0);
+    rv_mul(b, 29, 29, 6); rv_add(b, 29, 29, 7); rv_mul(b, 28, 28, 6);
+    ByteBuf_patch_u32_le(b, skm, rv_b_enc(0, 30, 0, b->len - skm));
+    rv_srli(b, 5, 5, 1);
+    int64_t skd = rv_bcc(b, 0, 5, 0, 0);
+    rv_mv(b, 30, 7); rv_mul(b, 7, 7, 6); rv_add(b, 7, 7, 30); rv_mul(b, 6, 6, 6);
+    rv_jal(b, 0, lp - b->len);
+    ByteBuf_patch_u32_le(b, skd, rv_b_enc(0, 5, 0, b->len - skd));
+    rv_mul(b, rx, rx, 28); rv_add(b, rx, rx, 29);
+    rv_imm32(b, ri, lim);
+    ByteBuf_patch_u32_le(b, ska, rv_b_enc(5, 0, 5, b->len - ska));
+}
+fn rv_emit_gf2_step(b: ByteBuf*, r: int64_t, k1: int64_t, k2: int64_t, k3: int64_t) { rv_slli(b, 28, r, k1); rv_xor(b, r, r, 28); rv_srai(b, 28, r, k2); rv_xor(b, r, r, 28); rv_slli(b, 28, r, k3); rv_xor(b, r, r, 28); }

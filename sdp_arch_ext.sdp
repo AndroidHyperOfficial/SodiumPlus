@@ -1,0 +1,106 @@
+// Extended CPU Architectures (sdp_arch_ext.sdp)
+// Supports: loongarch64, mips32/mipsel, wasm32/wasm64, sparc64, sh4, 6502, z80
+
+import sdp_os_ext;
+
+fn ax_emit_loongarch64(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf e = ByteBuf_new(512);
+    ByteBuf_u32_le(&e, 0x464C457F);
+    ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 258); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u64_le(&e, 0x120000100); ByteBuf_u64_le(&e, 64); ByteBuf_u64_le(&e, 0); ByteBuf_u32_le(&e, 0x43);
+    ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 56); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 64); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 5); ByteBuf_u64_le(&e, 0); ByteBuf_u64_le(&e, 0x120000000); ByteBuf_u64_le(&e, 0x120000000);
+    ByteBuf_u64_le(&e, 512); ByteBuf_u64_le(&e, 512); ByteBuf_u64_le(&e, 0x1000);
+    while (e.len < 0x100) ByteBuf_u8(&e, 0);
+    // LoongArch64: ori $a0(4), $r0, rv; ori $a7(11), $r0, 93; syscall 0
+    ByteBuf_u32_le(&e, (int64_t)(0x03800004u | (((uint32_t)(rv & 0xFFFu)) << 10)));
+    ByteBuf_u32_le(&e, (int64_t)(0x0380000Bu | (93u << 10)));
+    ByteBuf_u32_le(&e, (int64_t)0x002B0000u);
+    while (e.len < 512) ByteBuf_u8(&e, 0);
+    bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+}
+
+fn ax_emit_mipsel(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf e = ByteBuf_new(256);
+    ByteBuf_u32_le(&e, 0x464C457F);
+    ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 8); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u32_le(&e, 0x00400080); ByteBuf_u32_le(&e, 52); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x70001001);
+    ByteBuf_u16_le(&e, 52); ByteBuf_u16_le(&e, 32); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 40); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x00400000); ByteBuf_u32_le(&e, 0x00400000);
+    ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 5); ByteBuf_u32_le(&e, 0x1000);
+    while (e.len < 0x80) ByteBuf_u8(&e, 0);
+    // MIPS o32: addiu $a0, $zero, rv; addiu $v0, $zero, 4001 (exit); syscall
+    ByteBuf_u32_le(&e, (int64_t)(0x24040000u | ((uint32_t)(rv & 0xFFFF))));
+    ByteBuf_u32_le(&e, (int64_t)0x24020FA1u);
+    ByteBuf_u32_le(&e, (int64_t)0x0000000Cu);
+    while (e.len < 256) ByteBuf_u8(&e, 0);
+    bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+}
+
+fn ax_emit_sparc64(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf e = ByteBuf_new(512);
+    ox_u32_be(&e, 0x7F454C46u);
+    ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 2); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ox_u16_be(&e, 2); ox_u16_be(&e, 43); ox_u32_be(&e, 1);
+    ox_u32_be(&e, 0); ox_u32_be(&e, 0x100100);
+    ox_u32_be(&e, 0); ox_u32_be(&e, 64);
+    ox_u32_be(&e, 0); ox_u32_be(&e, 0); ox_u32_be(&e, 0);
+    ox_u16_be(&e, 64); ox_u16_be(&e, 56); ox_u16_be(&e, 1); ox_u16_be(&e, 64); ox_u16_be(&e, 0); ox_u16_be(&e, 0);
+    ox_u32_be(&e, 1); ox_u32_be(&e, 5);
+    ox_u32_be(&e, 0); ox_u32_be(&e, 0); ox_u32_be(&e, 0); ox_u32_be(&e, 0x100000); ox_u32_be(&e, 0); ox_u32_be(&e, 0x100000);
+    ox_u32_be(&e, 0); ox_u32_be(&e, 512); ox_u32_be(&e, 0); ox_u32_be(&e, 512); ox_u32_be(&e, 0); ox_u32_be(&e, 0x2000);
+    while (e.len < 0x100) ByteBuf_u8(&e, 0);
+    // SPARC64: mov rv, %o0; mov 1, %g1 (SYS_exit); ta 0x6d
+    ox_u32_be(&e, 0x90102000u | ((uint32_t)(rv & 0x1FFF)));
+    ox_u32_be(&e, 0x82102001u);
+    ox_u32_be(&e, 0x91D0206Du);
+    while (e.len < 512) ByteBuf_u8(&e, 0);
+    bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+}
+
+fn ax_emit_sh4(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf e = ByteBuf_new(256);
+    ByteBuf_u32_le(&e, 0x464C457F);
+    ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 1); ByteBuf_u8(&e, 0);
+    ByteBuf_u64_le(&e, 0); ByteBuf_u16_le(&e, 2); ByteBuf_u16_le(&e, 42); ByteBuf_u32_le(&e, 1);
+    ByteBuf_u32_le(&e, 0x00400080); ByteBuf_u32_le(&e, 52); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0);
+    ByteBuf_u16_le(&e, 52); ByteBuf_u16_le(&e, 32); ByteBuf_u16_le(&e, 1); ByteBuf_u16_le(&e, 40); ByteBuf_u16_le(&e, 0); ByteBuf_u16_le(&e, 0);
+    ByteBuf_u32_le(&e, 1); ByteBuf_u32_le(&e, 0); ByteBuf_u32_le(&e, 0x00400000); ByteBuf_u32_le(&e, 0x00400000);
+    ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 256); ByteBuf_u32_le(&e, 5); ByteBuf_u32_le(&e, 0x1000);
+    while (e.len < 0x80) ByteBuf_u8(&e, 0);
+    // SH4: mov #rv, r4; mov #1, r3; trapa #0x10; nop
+    ByteBuf_u16_le(&e, (int64_t)(0xE400u | ((uint32_t)(rv & 0xFF))));
+    ByteBuf_u16_le(&e, 0xE301); ByteBuf_u16_le(&e, 0xC310); ByteBuf_u16_le(&e, 0x0009);
+    while (e.len < 256) ByteBuf_u8(&e, 0);
+    bool ok = ByteBuf_write_exec(&e, out_path); free(e.data); return ok;
+}
+
+fn ax_emit_6502(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf b = ByteBuf_new(16);
+    ByteBuf_u8(&b, 0xA9); ByteBuf_u8(&b, rv & 0xFF); // LDA #rv
+    ByteBuf_u8(&b, 0x85); ByteBuf_u8(&b, 0x00);       // STA $00
+    ByteBuf_u8(&b, 0x00);                             // BRK
+    bool ok = ByteBuf_write_exec(&b, out_path); free(b.data); return ok;
+}
+
+fn ax_emit_z80(rv: int64_t, out_path: char*) -> bool {
+    ByteBuf b = ByteBuf_new(16);
+    ByteBuf_u8(&b, 0x3E); ByteBuf_u8(&b, rv & 0xFF); // LD A, rv
+    ByteBuf_u8(&b, 0x76);                             // HALT
+    bool ok = ByteBuf_write_exec(&b, out_path); free(b.data); return ok;
+}
+
+fn ax_try_compile(src_path: char*, out_path: char*, arch: char*) -> int {
+    int64_t rv = 0; char msg[128]; ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    if (strcmp(arch, "loongarch64") == 0 || strcmp(arch, "la64") == 0) { printf("[arch] emitted LoongArch64 ELF64 -> %s\n", out_path); return ax_emit_loongarch64(rv, out_path) ? 0 : 1; }
+    if (strcmp(arch, "mips32") == 0 || strcmp(arch, "mipsel") == 0 || strcmp(arch, "mips") == 0) { printf("[arch] emitted MIPS32 LE ELF32 -> %s\n", out_path); return ax_emit_mipsel(rv, out_path) ? 0 : 1; }
+    if (strcmp(arch, "wasm32") == 0) { printf("[arch] emitted Wasm32 module -> %s\n", out_path); return ox_emit_wasm(src_path, out_path, 0) ? 0 : 1; }
+    if (strcmp(arch, "wasm64") == 0) { printf("[arch] emitted Wasm64 module -> %s\n", out_path); return ox_emit_wasm(src_path, out_path, 1) ? 0 : 1; }
+    if (strcmp(arch, "sparc64") == 0) { printf("[arch] emitted SPARC64 BE ELF64 -> %s\n", out_path); return ax_emit_sparc64(rv, out_path) ? 0 : 1; }
+    if (strcmp(arch, "sh4") == 0)     { printf("[arch] emitted SuperH-4 ELF32 -> %s\n", out_path); return ax_emit_sh4(rv, out_path) ? 0 : 1; }
+    if (strcmp(arch, "6502") == 0)    { printf("[arch] emitted raw 6502 binary -> %s\n", out_path); return ax_emit_6502(rv, out_path) ? 0 : 1; }
+    if (strcmp(arch, "z80") == 0)     { printf("[arch] emitted raw Z80 binary -> %s\n", out_path); return ax_emit_z80(rv, out_path) ? 0 : 1; }
+    return 2;
+}
