@@ -1,13 +1,13 @@
 # SodiumPlus
 
-Self-hosted native compiler, **SPM** package manager, and **WebSod (`.wsod`)** runtime written in `.sdp`.
+SodiumPlus is one of PROBABLY fastest programming language exists 
 
-- **Targets:** Linux, FreeBSD, OpenBSD, macOS (Mach-O 64), AmigaOS (m68k Hunk), Windows (PE32+), Android (APK)
-- **Architectures:** `arm64`, `armv7`, `armv6`, `x64`, `x86`, `riscv64`, `riscv32`, `ppc64`, `ppc32`, `m68k`
-- **WebSod:** Encrypted binary UI AST (`AES-256-GCM` default, `AES-128-GCM` legacy, `WSOD-EXT-512` ChaCha20+AES-256 cascade, `WSOD-EXT-1024` PQ slot), gas-metered bytecode sandbox, tiled renderer from `128x128` to **`16k` (`15360x8640`)**, and adapters for Software, SDL2, Android SurfaceView, OpenGL/GLES2, Vulkan, and 3dfx Glide
-- **Built-in Android NDK / JNI 1.6:** Zero-header `JNIEnv` vtable helpers, `dlopen` `liblog.so`/`libandroid.so` `SurfaceView` blit, `sodiumplus ndk selftest|info|new-app|build-so`
-- **SPM:** Manifest (`spm.toml`), lockfile (`spm.lock`), safe `fork`/`execvp` cloning into `spm_modules/`
-- **Learn:** See [`TUTORIAL.md`](TUTORIAL.md)
+## FEATURES:
+support kinda almost every architectures and FOR RETRO GAMERS THE MOTOROLA 68K IS SUPPORTED TOO!!
+secureweb:the very secure feature that's more secure than tls 1.3/1.2 and https and ssl and etc
+WEBSOD:the best alternative to html/css and good old adobe flash which it doesnt exists anymore
+code syntax:it's techincally easier than python 
+SodiumPlus status:well it's expermintal so do expect some bugs
 
 ## Quick Build
 
