@@ -145,7 +145,7 @@ jobs:
         with:
           usesh: true
           run: |
-            cc -O3 -Wno-error -pthread -lm bootstrap.c -o sodiumplus_stage1
+            cc -O3 -w -Wno-error=incompatible-pointer-types -pthread -lm bootstrap.c -o sodiumplus_stage1
             ./sodiumplus_stage1 sodiumplus.sdp -o sodiumplus
             printf 'fn main() -> int { let x = 20 + 22; return x; }\n' > test_app.sdp
             ./sodiumplus test_app.sdp --os freebsd -o bin_os_freebsd
@@ -164,7 +164,7 @@ jobs:
           prepare: pkg_add git
           usesh: true
           run: |
-            cc -O3 -Wno-error -pthread -lm bootstrap.c -o sodiumplus_stage1
+            cc -O3 -w -Wno-error=incompatible-pointer-types -pthread -lm bootstrap.c -o sodiumplus_stage1
             ./sodiumplus_stage1 sodiumplus.sdp -o sodiumplus
             printf 'fn main() -> int { let x = 20 + 22; return x; }\n' > test_app.sdp
             ./sodiumplus test_app.sdp --os openbsd -o bin_os_openbsd
@@ -183,7 +183,7 @@ jobs:
           prepare: pkg_add git
           usesh: true
           run: |
-            cc -O3 -Wno-error -pthread -lm bootstrap.c -o sodiumplus_stage1
+            gcc -O3 -w -Wno-error=incompatible-pointer-types -pthread -lm bootstrap.c -o sodiumplus_stage1
             ./sodiumplus_stage1 sodiumplus.sdp -o sodiumplus
             printf 'fn main() -> int { let x = 20 + 22; return x; }\n' > test_app.sdp
             ./sodiumplus test_app.sdp --os netbsd -o bin_os_netbsd
