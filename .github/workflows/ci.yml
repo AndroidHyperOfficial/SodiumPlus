@@ -1,0 +1,103 @@
+name: SodiumPlus Multi-Arch & OS CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test-architectures:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang & QEMU User Emulators
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang qemu-user-static binfmt-support
+
+      - name: Bootstrap SodiumPlus
+        run: |
+          clang -O3 -Wno-everything -pthread -lm bootstrap.c -o sodiumplus_stage1
+          ./sodiumplus_stage1 sodiumplus.sdp -o sodiumplus
+          chmod +x ./sodiumplus
+
+      - name: Run Core & Security Self-Tests
+        run: |
+          ./sodiumplus crypto
+          ./sodiumplus websod selftest
+          ./sodiumplus websod sandbox-test
+          ./sodiumplus secureweb selftest
+          ./sodiumplus ndk selftest
+          ./sodiumplus json selftest
+
+      - name: Compile and Test Multi-Architecture Binaries via QEMU
+        run: |
+          # Create a test program that returns 42
+          printf 'fn main() -> int { let x = 20 + 22; return x; }\n' > test_app.sdp
+
+          # 1. Native x86_64
+          ./sodiumplus test_app.sdp --arch x64 -o bin_x64
+          ./bin_x64 || [ $? -eq 42 ]
+
+          # 2. ARM64
+          ./sodiumplus test_app.sdp --arch arm64 -o bin_arm64
+          qemu-aarch64-static ./bin_arm64 || [ $? -eq 42 ]
+
+          # 3. ARMv7
+          ./sodiumplus test_app.sdp --arch armv7 -o bin_armv7
+          qemu-arm-static ./bin_armv7 || [ $? -eq 42 ]
+
+          # 4. RISC-V 64-bit
+          ./sodiumplus test_app.sdp --arch riscv64 -o bin_rv64
+          qemu-riscv64-static ./bin_rv64 || [ $? -eq 42 ]
+
+          # 5. RISC-V 32-bit
+          ./sodiumplus test_app.sdp --arch riscv32 -o bin_rv32
+          qemu-riscv32-static ./bin_rv32 || [ $? -eq 42 ]
+
+          # 6. MIPS Little-Endian
+          ./sodiumplus test_app.sdp --arch mipsel -o bin_mipsel
+          qemu-mipsel-static ./bin_mipsel || [ $? -eq 42 ]
+
+          # 7. Motorola 68020 (m68k Linux)
+          ./sodiumplus test_app.sdp --arch m68k -o bin_m68k
+          qemu-m68k-static ./bin_m68k || [ $? -eq 42 ]
+
+      - name: Compile Cross-OS Images & Binaries
+        run: |
+          # Test OS target emitters (FreeBSD, OpenBSD, Windows, macOS, Android, WebAssembly, etc.)
+          for os_target in freebsd openbsd netbsd dragonfly macos ios amigaos atari beos dos bios uefi wasi; do
+            ./sodiumplus test_app.sdp --os "$os_target" -o "bin_os_$os_target"
+            ls -lh "bin_os_$os_target"
+          done
+
+      - name: Compile Windows PE32+ Executable
+        run: |
+          ./sodiumplus test_app.sdp --os windows -o app_win.exe
+
+      - name: Upload Windows Executable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-binary
+          path: app_win.exe
+
+  test-on-real-windows:
+    needs: build-and-test-architectures
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows Binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-test-binary
+
+      - name: Execute on Windows
+        shell: pwsh
+        run: |
+          .\app_win.exe
+          $rc = $LASTEXITCODE
+          Write-Host "Windows binary exited with: $rc"
+          if ($rc -ne 42) { exit 1 }
