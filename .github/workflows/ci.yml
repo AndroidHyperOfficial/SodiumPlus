@@ -17,7 +17,7 @@ jobs:
       - name: Install Clang & QEMU User Emulators
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang qemu-user-static binfmt-support
+          sudo apt-get install -y clang qemu-user-binfmt binfmt-support
 
       - name: Bootstrap SodiumPlus
         run: |
