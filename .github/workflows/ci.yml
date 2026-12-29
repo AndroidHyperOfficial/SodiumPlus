@@ -94,20 +94,20 @@ jobs:
           name: windows-binary
           path: app_win.exe
 
-  macOS-execution:
+  macos-execution:
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build & Run on macOS (Mach-O)
+      - name: Build & Run on macOS (Native Clang Mach-O)
         run: |
           clang -O3 -Wno-everything -pthread -lm bootstrap.c -o sodiumplus_stage1
           ./sodiumplus_stage1 sodiumplus.sdp -o sodiumplus
           chmod +x ./sodiumplus
 
           printf 'fn main() -> int { let x = 20 + 22; return x; }\n' > test_app.sdp
-          ./sodiumplus test_app.sdp --os macos -o bin_os_macos
+          ./sodiumplus test_app.sdp -o bin_os_macos
           codesign -s - bin_os_macos
           ./bin_os_macos || [ $? -eq 42 ]
           echo "[SUCCESS] macOS binary executed successfully!"
@@ -161,6 +161,7 @@ jobs:
       - name: Run on OpenBSD VM
         uses: vmactions/openbsd-vm@v1
         with:
+          prepare: pkg_add git
           usesh: true
           run: |
             cc -O3 -w -pthread -lm bootstrap.c -o sodiumplus_stage1
@@ -179,6 +180,7 @@ jobs:
       - name: Run on NetBSD VM
         uses: vmactions/netbsd-vm@v1
         with:
+          prepare: pkgin -y install git
           usesh: true
           run: |
             cc -O3 -w -pthread -lm bootstrap.c -o sodiumplus_stage1
