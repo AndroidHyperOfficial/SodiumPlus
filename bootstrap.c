@@ -6764,7 +6764,7 @@ if(toks [scan ].kind ==TK_LPAREN )d ++;
 else if(toks [scan ].kind ==TK_RPAREN )d --;
 scan ++;
 }
-if(scan <count &&toks [scan ].kind ==TK_QMARK ){
+if(scan <count &&toks [scan ].kind ==TK_QMARK &&scan +1 <count &&toks [scan +1 ].kind ==TK_SEMI ){
 fprintf (out ,"sdp_try(");
 }
 }

@@ -66,9 +66,9 @@ fn wsod_vm_exec(code: uint32_t*, n_insns: int64_t, caps: uint32_t, gas_limit: ui
         else if (op == 0x10u) regs[a] = regs[b] + regs[c];
         else if (op == 0x11u) regs[a] = regs[b] - regs[c];
         else if (op == 0x12u) regs[a] = regs[b] * regs[c];
-        else if (op == 0x13u) { if (regs[c] != 0) regs[a] = regs[b] / regs[c]; else regs[a] = 0; }
+        else if (op == 0x13u) { if (regs[c] != 0 && !(regs[b] == INT64_MIN && regs[c] == -1)) regs[a] = regs[b] / regs[c]; else regs[a] = 0; }
         else if (op == 0x14u) regs[a] += (int64_t)sbx;
-        else if (op == 0x15u) { if (regs[c] != 0) regs[a] = regs[b] % regs[c]; else regs[a] = 0; }
+        else if (op == 0x15u) { if (regs[c] != 0 && !(regs[b] == INT64_MIN && regs[c] == -1)) regs[a] = regs[b] % regs[c]; else regs[a] = 0; }
         else if (op == 0x16u) regs[a] = regs[b] & regs[c];
         else if (op == 0x17u) regs[a] = regs[b] | regs[c];
         else if (op == 0x18u) regs[a] = regs[b] ^ regs[c];

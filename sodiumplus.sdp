@@ -14,6 +14,11 @@ import sdp_os_targets;
 import sdp_os_ext;
 import sdp_arch_ext;
 import sdp_full_backends;
+import sdp_crypto;
+import sdp_json;
+import websod_audio;
+import websod_hwdrm;
+import websod_tls;
 import websod_libs;
 import sdp_tools_ext;
 import sdp_full_coverage;
@@ -261,9 +266,10 @@ fn emit_interpolated_string(out: FILE*, raw: char*) {
     }
     char fmt[2048] = {0};
     char args[2048] = {0};
-    size_t fi = 0;
+    size_t fi = 0; size_t ai = 0;
     const char* p = raw;
-    while (*p) {
+    while (*p && fi + 3 < sizeof(fmt)) {
+        if (*p == '%') { fmt[fi++] = '%'; fmt[fi++] = '%'; p++; continue; }
         if (*p == 123) {
             const char* end = strchr(p + 1, 125);
             if (end) {
@@ -271,16 +277,19 @@ fn emit_interpolated_string(out: FILE*, raw: char*) {
                 size_t elen = (size_t)(end - (p + 1));
                 if (elen >= sizeof(expr)) elen = sizeof(expr) - 1;
                 memcpy(expr, p + 1, elen);
-                fmt[fi++] = '%';
-                fmt[fi++] = 's';
-                if (args[0] != '\0') strcat(args, ", ");
-                strcat(args, expr);
+                fmt[fi++] = '%'; fmt[fi++] = 's';
+                size_t need = (ai > 0 ? 2u : 0u) + elen;
+                if (ai + need + 1 < sizeof(args)) {
+                    if (ai > 0) { args[ai++] = ','; args[ai++] = ' '; }
+                    memcpy(args + ai, expr, elen); ai += elen; args[ai] = '\0';
+                }
                 p = end + 1;
                 continue;
             }
         }
         fmt[fi++] = *p++;
     }
+    fmt[fi] = '\0';
     fprintf(out, "sdp_fmt(\"%s\", %s)", fmt, args);
 }
 
@@ -817,20 +826,19 @@ fn compile_sdp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
     Lexer_init(&lx, src);
 
     // Fast token path
-    Token* toks = (Token*)calloc(65536, sizeof(Token));
+    int tcap = 4096;
+    Token* toks = (Token*)malloc((size_t)tcap * sizeof(Token));
     int count = 0;
-    while (count < 65535) {
+    while (1) {
+        if (count >= tcap - 1) { tcap *= 2; toks = (Token*)realloc(toks, (size_t)tcap * sizeof(Token)); }
         toks[count] = Lexer_next(&lx);
         if (toks[count].kind == TK_EOF) break;
         count++;
     }
 
-    const char* pfx = getenv("PREFIX"); if (!pfx) pfx = "/tmp";
-    char ir_file[512];
-    if (getenv("PREFIX")) snprintf(ir_file, sizeof(ir_file), "%s/tmp/sodiumplus_build.c", pfx);
-    else snprintf(ir_file, sizeof(ir_file), "/tmp/sodiumplus_build.c");
-
-    FILE* out = fopen(ir_file, "w");
+    char ir_file[512]; const char* _td = getenv("TMPDIR"); const char* _px = getenv("PREFIX"); if (_td && _td[0]) snprintf(ir_file, sizeof(ir_file), "%s/sdp_build_XXXXXX", _td); else if (_px && _px[0]) snprintf(ir_file, sizeof(ir_file), "%s/tmp/sdp_build_XXXXXX", _px); else strcpy(ir_file, "/tmp/sdp_build_XXXXXX");
+    int ir_fd = mkstemp(ir_file);
+    FILE* out = (ir_fd >= 0) ? fdopen(ir_fd, "w") : 0;
     if (!out) { fprintf(stderr, "error: cannot write temp IR %s\n", ir_file); return false; }
 
     CompilerState state;
@@ -868,18 +876,28 @@ fn compile_sdp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
     if (test_mode) {
         fprintf(out, "\nint main(void) \x7b\n");
         for (int t = 0; t < state.test_count; t++) {
-            fprintf(out, "    printf(\"[test] %s ... \"); sdp_test_%d(); printf(\"ok\\n\");\n", state.test_names[t], t);
+            fprintf(out, "    printf(\"[test] %%s ... \", \"%s\"); sdp_test_%d(); printf(\"ok\\n\");\n", state.test_names[t], t);
         }
         fprintf(out, "    return 0;\n\x7d\n");
     }
     fclose(out);
 
-    char cmd[1024];
-    if (check_only) snprintf(cmd, sizeof(cmd), "clang -fsyntax-only -Wno-everything \"%s\"", ir_file);
-    else if (strcmp(target_arch, "native") != 0) snprintf(cmd, sizeof(cmd), "clang -O3 -target %s-linux-gnu -Wno-everything -pthread -lm \"%s\" -o \"%s\"", target_arch, ir_file, output_bin);
-    else snprintf(cmd, sizeof(cmd), "clang -O3 -Wno-everything -pthread -lm \"%s\" -o \"%s\"", ir_file, output_bin);
-
-    int rc = system(cmd);
+    int rc = 1; pid_t cpid = fork();
+    if (cpid == 0) {
+        if (check_only) {
+            char* av[7] = { "clang", "-fsyntax-only", "-Wno-everything", "-x", "c", ir_file, 0 };
+            execvp("clang", av);
+        } else if (strcmp(target_arch, "native") != 0) {
+            char tgt[128]; snprintf(tgt, sizeof(tgt), "%s-linux-gnu", target_arch);
+            char* av[13] = { "clang", "-O3", "-target", tgt, "-Wno-everything", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            execvp("clang", av);
+        } else {
+            char* av[11] = { "clang", "-O3", "-Wno-everything", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            execvp("clang", av);
+        }
+        _exit(127);
+    }
+    if (cpid > 0) { int st = 0; waitpid(cpid, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1; }
     remove(ir_file);
     free(toks);
     free(src);
@@ -971,9 +989,7 @@ fn sdp_tui_edit(filename: char*) {
 }
 
 fn init_project(name: char*) {
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "mkdir -p \"%s/src\" \"%s/libs\"", name, name);
-    system(cmd);
+    mkdir(name, 0755); char d1[512]; snprintf(d1,sizeof(d1),"%s/src",name); mkdir(d1,0755); snprintf(d1,sizeof(d1),"%s/libs",name); mkdir(d1,0755);
     char main_p[512]; snprintf(main_p, sizeof(main_p), "%s/src/main.sdp", name);
     FILE* f = fopen(main_p, "w");
     fprintf(f, "say \"Hello from SodiumPlus!\"\n");
@@ -1248,6 +1264,9 @@ fn main(argc: int, argv: char**) -> int {
     if (strcmp(argv[1], "sign") == 0 && argc >= 4) return tx_sign_file(argv[2], argv[3]);
     if (strcmp(argv[1], "lsp") == 0) return tx_lsp_stdio();
     if (strcmp(argv[1], "host-server") == 0) return sdp_host_server_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "crypto") == 0) return sdp_crypto_selftest();
+    if (strcmp(argv[1], "json") == 0) return json_cli(argc - 1, argv + 1);
+    if (strcmp(argv[1], "tls") == 0) return wtls_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "secureweb") == 0) return swp_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "tutorial") == 0) { printf("See TUTORIAL.md for the full SodiumPlus & WebSod guide.\n"); return 0; }
     if (strcmp(argv[1], "fmt") == 0 && argc >= 3) return sdp_fmt_file(argv[2]);
@@ -1285,6 +1304,12 @@ fn main(argc: int, argv: char**) -> int {
             return wsod2sdp_convert(argv[3], argv[4], argc >= 6 ? argv[5] : "");
         }
         if (argc >= 3 && strcmp(argv[2], "libs-test") == 0) return wl_libs_selftest();
+        if (argc >= 3 && strcmp(argv[2], "audio-info") == 0) return waud_info();
+        if (argc >= 3 && strcmp(argv[2], "audio-test") == 0) return waud_selftest();
+        if (argc >= 3 && strcmp(argv[2], "hwdrm-info") == 0) return hwdrm_info();
+        if (argc >= 3 && strcmp(argv[2], "hwdrm-test") == 0) return hwdrm_selftest();
+        if (argc >= 3 && strcmp(argv[2], "json-test") == 0) return json_selftest();
+        if (argc >= 3 && strcmp(argv[2], "tls-test") == 0) return wtls_selftest();
         if (argc >= 4 && strcmp(argv[2], "boot-init") == 0) return wl_boot_init(argv[3], argc >= 5 ? argv[4] : "websod_boot.img");
         return websod_gfx_cli(argc - 1, argv + 1); }
     
@@ -1337,9 +1362,21 @@ fn main(argc: int, argv: char**) -> int {
     if (strcmp(argv[1], "init") == 0 && argc >= 3) { init_project(argv[2]); return 0; }
 
     if (strcmp(argv[1], "add") == 0 && argc >= 3) {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "mkdir -p deps && git clone --depth 1 \"%s\" deps/$(basename \"%s\" .git) && echo \"%s\" >> sodiumplus.deps", argv[2], argv[2], argv[2]);
-        return system(cmd);
+        if (argv[2][0] == '-' || strpbrk(argv[2], ";`$|&")) { fprintf(stderr, "error: invalid URL\n"); return 1; }
+        mkdir("deps", 0755);
+        char* sl = strrchr(argv[2], '/');
+        char bn[128]; strncpy(bn, sl ? sl + 1 : argv[2], 127); bn[127] = '\0';
+        size_t bl = strlen(bn); if (bl > 4 && strcmp(bn + bl - 4, ".git") == 0) bn[bl - 4] = '\0';
+        if (!bn[0] || strstr(bn, "..")) return 1;
+        char dest[256]; snprintf(dest, sizeof(dest), "deps/%s", bn);
+        pid_t gp = fork();
+        if (gp == 0) { char* av[8] = { "git", "clone", "--depth", "1", "--", argv[2], dest, 0 }; execvp("git", av); _exit(127); }
+        int st = 0; if (gp > 0) waitpid(gp, &st, 0);
+        if (gp > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            FILE* df = fopen("sodiumplus.deps", "a"); if (df) { fprintf(df, "%s\n", argv[2]); fclose(df); }
+            return 0;
+        }
+        return 1;
     }
 
     if (strcmp(argv[1], "check") == 0 && argc >= 3) {
@@ -1392,20 +1429,23 @@ fn main(argc: int, argv: char**) -> int {
         if (!ost_compile_target(argv[1], out_path, target_os, target_arch)) return 1;
         return 0;
     }
-    int fbc = fb_compile_full(argv[1], out_path, target_os, target_arch);
-    if (fbc == 0) return 0;
-    if (fbc == 1) return 1;
-    int fc_rc = fc_compile_arch(argv[1], out_path, target_arch);
-    if (fc_rc == 0) return 0;
-    if (fc_rc == 1) return 1;
-    int arc = ax_try_compile(argv[1], out_path, target_arch);
-    if (arc == 0) return 0;
-    if (arc == 1) return 1;
+    bool std_lx = (strcmp(target_arch,"native")==0||strcmp(target_arch,"x64")==0||strcmp(target_arch,"x86_64")==0||strcmp(target_arch,"arm64")==0||strcmp(target_arch,"aarch64")==0||strcmp(target_arch,"armv7")==0||strcmp(target_arch,"armv6")==0||strcmp(target_arch,"x86")==0);
+    if (!std_lx) {
+        int fbc = fb_compile_full(argv[1], out_path, target_os, target_arch);
+        if (fbc == 0) return 0;
+        if (fbc == 1) return 1;
+        int fc_rc = fc_compile_arch(argv[1], out_path, target_arch);
+        if (fc_rc == 0) return 0;
+        if (fc_rc == 1) return 1;
+        int arc = ax_try_compile(argv[1], out_path, target_arch);
+        if (arc == 0) return 0;
+        if (arc == 1) return 1;
+    }
     FILE* pf = fopen(argv[1], "rb");
     bool need_c = false;
     if (pf) {
         char pr[4096]; size_t pn = fread(pr, 1, 4095, pf); pr[pn] = 0; fclose(pf);
-        if (strstr(pr, "#include") || strstr(pr, "sdp_std") || strstr(pr, "websod") || strstr(pr, "printf")) need_c = true;
+        if (strncmp(pr, "#include", 8)==0 || strstr(pr, "\n#include") || strstr(pr, "import sdp_std") || strstr(pr, "import websod")) need_c = true;
     }
     if (!need_c && native_compile_file(argv[1], out_path, target_arch)) { return 0; }
     if (!compile_sdp_file(argv[1], out_path, target_arch, false, false)) return 1;

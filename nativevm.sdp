@@ -55,7 +55,7 @@ fn nvm_jit_compile(prog: NvmProgram*) -> int64_t {
 #if defined(__i386__)
     return nvm_jit_x86(prog);
 #endif
-    for (int64_t k=0; k<prog->code_len; k++) { int64_t op=prog->code[k]&0xFF; if (op >= 0x50 && op != 0x6C && op != 0x6D) return 0; }
+    for (int64_t k=0; k<prog->code_len; k++) { int64_t op=prog->code[k]&0xFF; if (op >= 0x50 && op != 0x6C && op != 0x6D && op != 0xFF) return 0; }
 #if defined(__arm__)
     ByteBuf b32=ByteBuf_new(8192);
     int64_t* po32=(int64_t*)calloc((size_t)(prog->code_len+1),sizeof(int64_t));
@@ -238,7 +238,7 @@ fn nvm_shim_invoke(cp: CpPool*, cpi: int64_t, regs: int64_t*, base: int64_t, is_
         if (strcmp(meth,"<init>")==0) { char* sb=(char*)Arena_alloc(heap,512); sb[0]='\0'; regs[base]=(int64_t)sb; }
         else if (strcmp(meth,"append")==0) {
             char* sb=(char*)regs[base];
-            if (sb) { if(strstr(desc,"Ljava/lang/String;")){char* s=(char*)regs[arg0];if(s)strncat(sb,s,500-strlen(sb));} else{char t[32];snprintf(t,32,"%lld",(long long)regs[arg0]);strncat(sb,t,500-strlen(sb));} }
+            if (sb) { size_t sl=strlen(sb); if(sl<500){ if(strstr(desc,"Ljava/lang/String;")){char* s=(char*)regs[arg0];if(s)strncat(sb,s,500-sl);} else{char t[32];snprintf(t,32,"%lld",(long long)regs[arg0]);strncat(sb,t,500-sl);} } }
             regs[base]=(int64_t)sb;
         } else if (strcmp(meth,"toString")==0) regs[base]=regs[base];
         return;
@@ -504,8 +504,8 @@ fn zip_inflate(src: uint8_t*, comp_len: int64_t, out_buf: ByteBuf*) -> bool {
         else if(bt==1||bt==2){
             HuffTree lt; HuffTree dt; int64_t lens[320];
             if(bt==1){for(int64_t i=0;i<=143;i++)lens[i]=8;for(int64_t i=144;i<=255;i++)lens[i]=9;for(int64_t i=256;i<=279;i++)lens[i]=7;for(int64_t i=280;i<=287;i++)lens[i]=8;huff_build(&lt,lens,288);for(int64_t i=0;i<32;i++)lens[i]=5;huff_build(&dt,lens,32);}
-            else{int64_t hl=bs_bits(&bs,5)+257;int64_t hd=bs_bits(&bs,5)+1;int64_t hc=bs_bits(&bs,4)+4;int64_t cl[19];memset(cl,0,sizeof(cl));for(int64_t i=0;i<hc;i++)cl[co[i]]=bs_bits(&bs,3);HuffTree ct;huff_build(&ct,cl,19);int64_t ix=0;while(ix<hl+hd){int64_t s=huff_decode(&bs,&ct);if(s<16)lens[ix++]=s;else{int64_t r=0;int64_t v=0;if(s==16){v=lens[ix-1];r=3+bs_bits(&bs,2);}else if(s==17)r=3+bs_bits(&bs,3);else r=11+bs_bits(&bs,7);while(r-->0)lens[ix++]=v;}}huff_build(&lt,lens,hl);huff_build(&dt,lens+hl,hd);}
-            while(true){int64_t s=huff_decode(&bs,&lt);if(s<256)ByteBuf_u8(out_buf,s);else if(s==256)break;else{int64_t lc=s-257;int64_t ml=lb[lc]+bs_bits(&bs,le[lc]);int64_t dc=huff_decode(&bs,&dt);int64_t di=db[dc]+bs_bits(&bs,de[dc]);int64_t sp=out_buf->len-di;for(int64_t k=0;k<ml;k++)ByteBuf_u8(out_buf,(int64_t)out_buf->data[sp+k]);}}
+            else{int64_t hl=bs_bits(&bs,5)+257;int64_t hd=bs_bits(&bs,5)+1;int64_t hc=bs_bits(&bs,4)+4;int64_t cl[19];memset(cl,0,sizeof(cl));for(int64_t i=0;i<hc;i++)cl[co[i]]=bs_bits(&bs,3);HuffTree ct;huff_build(&ct,cl,19);int64_t ix=0;if(hl+hd>320)return false;while(ix<hl+hd){int64_t s=huff_decode(&bs,&ct);if(s<16)lens[ix++]=s;else{int64_t r=0;int64_t v=0;if(s==16){v=lens[ix-1];r=3+bs_bits(&bs,2);}else if(s==17)r=3+bs_bits(&bs,3);else r=11+bs_bits(&bs,7);while(r-->0)lens[ix++]=v;}}huff_build(&lt,lens,hl);huff_build(&dt,lens+hl,hd);}
+            while(true){int64_t s=huff_decode(&bs,&lt);if(s<256)ByteBuf_u8(out_buf,s);else if(s==256)break;else{int64_t lc=s-257;int64_t ml=lb[lc]+bs_bits(&bs,le[lc]);int64_t dc=huff_decode(&bs,&dt);int64_t di=db[dc]+bs_bits(&bs,de[dc]);if(di<=0||di>out_buf->len||out_buf->len+ml>8000000)return false;int64_t sp=out_buf->len-di;for(int64_t k=0;k<ml;k++)ByteBuf_u8(out_buf,(int64_t)out_buf->data[sp+k]);}}
         } else return false;
     }
     return true;

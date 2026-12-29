@@ -28,6 +28,7 @@ fn wl_drm_open(path: char*, key32: uint8_t*, now_unix: uint64_t, out_buf: ByteBu
     uint64_t exp = 0;
     for (int i = 0; i < 8; i++) exp |= ((uint64_t)out_buf->data[i]) << (i * 8);
     if (now_unix > exp) { fprintf(stderr, "[wsod-drm] license expired\n"); free(out_buf->data); return false; }
+    memmove(out_buf->data, out_buf->data + 8, (size_t)(out_buf->len - 8)); out_buf->len -= 8;
     return true;
 }
 
@@ -91,6 +92,7 @@ fn wl_rle_encode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
 fn wl_rle_decode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
     for (int64_t i = 0; i + 1 < len; i += 2) {
         int run = (int)src[i]; uint8_t v = src[i + 1];
+        if (out->len + run > 4194304) return;
         for (int k = 0; k < run; k++) ByteBuf_u8(out, (int64_t)v);
     }
 }

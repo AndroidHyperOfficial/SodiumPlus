@@ -41,10 +41,10 @@ fn p64_emit_gauss_sum(b: ByteBuf*, rs: int64_t, ri: int64_t, lim: int64_t) {
     ByteBuf_u32_le(b, (int64_t)0x38A5FFFFu); // addi r5, r5, -1
     ByteBuf_u32_le(b, (int64_t)0x70800001u); // andi. r0, r4, 1
     int64_t od = b->len; ByteBuf_u32_le(b, (int64_t)0x40820000u); // bne odd
-    ByteBuf_u32_le(b, (int64_t)0x7884F802u); // srdi r4, r4, 1
+    ByteBuf_u32_le(b, (int64_t)0x7884F842u); // srdi r4, r4, 1
     int64_t j1 = b->len; ByteBuf_u32_le(b, (int64_t)0x48000000u);
     ByteBuf_patch_u32_le(b, od, (int64_t)(0x40820000u | ((uint32_t)(b->len - od) & 0xFFFCu)));
-    ByteBuf_u32_le(b, (int64_t)0x78A5F802u); // srdi r5, r5, 1
+    ByteBuf_u32_le(b, (int64_t)0x78A5F842u); // srdi r5, r5, 1
     ByteBuf_patch_u32_le(b, j1, (int64_t)(0x48000000u | ((uint32_t)(b->len - j1) & 0x03FFFFFCu)));
     ByteBuf_u32_le(b, (int64_t)0x7C8429D2u); // mulld r4, r4, r5
     ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rs << 21) | ((uint32_t)rs << 16) | (4u << 11)));
@@ -61,7 +61,7 @@ fn p64_emit_affine8(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: i
     ByteBuf_u32_le(b, (int64_t)0x2C240000u);
     int64_t ska = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u);
     ByteBuf_u32_le(b, (int64_t)0x70870007u); // andi. r7, r4, 7
-    ByteBuf_u32_le(b, (int64_t)0x7884E802u); // srdi r4, r4, 3
+    ByteBuf_u32_le(b, (int64_t)0x7884E8C2u); // srdi r4, r4, 3
     ByteBuf_u32_le(b, (int64_t)0x2C240000u);
     int64_t sk8 = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
     ByteBuf_u32_le(b, (int64_t)0x7C8903A6u); // mtctr r4
@@ -279,7 +279,7 @@ fn p64_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t,
     ByteBuf_u32_le(b, (int64_t)0x7D083214u); // add r8, r8, r6
     ByteBuf_u32_le(b, (int64_t)0x7CE729D2u); // mulld r7, r7, r5
     ByteBuf_patch_u32_le(b, skm, (int64_t)(0x41820000u | ((uint32_t)(b->len - skm) & 0xFFFCu)));
-    ByteBuf_u32_le(b, (int64_t)0x7884F802u); // srdi r4, r4, 1
+    ByteBuf_u32_le(b, (int64_t)0x7884F842u); // srdi r4, r4, 1
     ByteBuf_u32_le(b, (int64_t)0x2C240000u);
     int64_t skd = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
     p64_mr(b, 9, 6);

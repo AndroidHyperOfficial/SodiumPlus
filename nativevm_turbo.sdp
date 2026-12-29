@@ -61,6 +61,7 @@ fn nvm_jit_turbo(prog: NvmProgram*) -> int64_t {
         else if(op==0x41||op==0xFF){ int64_t ra=(a<8)?(21+a):0; if(a>=8)a64_ldr(&b,0,19,a*8); if(ra!=0)a64_mov_rr(&b,0,ra); a64_ldr(&b,30,31,80); for(int64_t k=0;k<10;k++)a64_ldr(&b,19+k,31,k*8); a64_add_imm(&b,31,31,96); a64_ret(&b); }
         else if(op!=0x35){ for(int64_t k=0;k<8;k++)a64_str(&b,21+k,19,k*8); a64_mov_rr(&b,0,19); a64_mov_imm64(&b,1,ins); a64_mov_rr(&b,2,20); a64_mov_imm64(&b,9,sa); ByteBuf_u32_le(&b,(int64_t)0xD63F0120); for(int64_t k=0;k<8;k++)a64_ldr(&b,21+k,19,k*8); }
     }
+    po[prog->code_len]=b.len;
     for(int64_t i=0;i<fc;i++){ int64_t p=fp[i]; int64_t rel=(po[ft[i]]-p)/4; uint32_t orig=(uint32_t)ByteBuf_get_u32_le(&b,p); if((orig>>26)==5) ByteBuf_patch_u32_le(&b,p,(int64_t)((uint32_t)0x14000000|((uint32_t)rel&0x03FFFFFF))); else ByteBuf_patch_u32_le(&b,p,(int64_t)((orig&0xFF00001F)|(((uint32_t)rel&0x7FFFF)<<5))); }
 #elif defined(__x86_64__)
     x64_push(&b,3); x64_push(&b,5); x64_push(&b,12); x64_push(&b,13); x64_push(&b,14); x64_push(&b,15);
@@ -78,6 +79,7 @@ fn nvm_jit_turbo(prog: NvmProgram*) -> int64_t {
         else if(op==0x41||op==0xFF){ if(a<8)x64_mov_rr(&b,0,8+a); else x64_mov_r_mem(&b,0,3,a*8); ByteBuf_u8(&b,0x48); ByteBuf_u8(&b,0x83); ByteBuf_u8(&b,0xC4); ByteBuf_u8(&b,0x08); x64_pop(&b,15); x64_pop(&b,14); x64_pop(&b,13); x64_pop(&b,12); x64_pop(&b,5); x64_pop(&b,3); x64_ret(&b); }
         else if(op!=0x35){ for(int64_t k=0;k<8;k++)x64_mov_mem_r(&b,3,k*8,8+k); ByteBuf_u8(&b,0x48); ByteBuf_u8(&b,0x89); ByteBuf_u8(&b,0xDF); ByteBuf_u8(&b,0x48); ByteBuf_u8(&b,0xBE); ByteBuf_u64_le(&b,ins); ByteBuf_u8(&b,0x48); ByteBuf_u8(&b,0x89); ByteBuf_u8(&b,0xEA); ByteBuf_u8(&b,0x48); ByteBuf_u8(&b,0xB8); ByteBuf_u64_le(&b,sa); ByteBuf_u8(&b,0xFF); ByteBuf_u8(&b,0xD0); for(int64_t k=0;k<8;k++)x64_mov_r_mem(&b,8+k,3,k*8); }
     }
+    po[prog->code_len]=b.len;
     for(int64_t i=0;i<fc;i++) ByteBuf_patch_u32_le(&b,fp[i],po[ft[i]]-(fp[i]+4));
 #else
     free(po); free(fp); free(ft); free(b.data); return nvm_jit_compile(prog);

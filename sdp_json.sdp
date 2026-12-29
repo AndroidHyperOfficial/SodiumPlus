@@ -1,0 +1,205 @@
+// SodiumPlus & WebSod RFC 8259 JSON Parser & Serializer (depth cap 64, size cap 16MB)
+import websod;
+#define JSON_MAX_DEPTH 64
+#define JSON_MAX_BYTES 16777216
+#define WSOD_NODE_JSON 12u
+
+enum JsonKind { JSON_NULL, JSON_BOOL, JSON_NUMBER, JSON_STRING, JSON_ARRAY, JSON_OBJECT }
+
+struct JsonVal {
+    kind: JsonKind, bval: bool, nval: double, ival: int64_t, is_int: bool,
+    sval: char*, slen: size_t, keys: char**, items: JsonVal**, len: size_t, cap: size_t,
+}
+struct JsonErr { ok: bool, line: int, col: int, msg: char[128], }
+struct JsonParser { src: char*, len: size_t, pos: size_t, line: int, col: int, err: JsonErr, }
+
+static JsonVal* j_new(JsonKind k) { JsonVal* v = (JsonVal*)calloc(1, sizeof(JsonVal)); if (v) v->kind = k; return v; }
+fn json_free(v: JsonVal*) {
+    if (!v) return;
+    if (v->sval) free(v->sval);
+    for (size_t i = 0; i < v->len; i++) { if (v->keys && v->keys[i]) free(v->keys[i]); if (v->items && v->items[i]) json_free(v->items[i]); }
+    free(v->keys); free(v->items); free(v);
+}
+static void j_err(JsonParser* p, const char* m) { if (!p->err.ok) return; p->err.ok=false; p->err.line=p->line; p->err.col=p->col; snprintf(p->err.msg,128,"%s",m); }
+static void j_ws(JsonParser* p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c==' '||c=='\t'||c=='\r') { p->pos++; p->col++; }
+        else if (c=='\n') { p->pos++; p->line++; p->col=1; } else break;
+    }
+}
+static int j_hex4(JsonParser* p, uint32_t* o) {
+    if (p->pos + 4 > p->len) return 0;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p->src[p->pos + i]; uint32_t d = 0;
+        if (c>='0'&&c<='9') d=(uint32_t)(c-'0');
+        else if (c>='a'&&c<='f') d=(uint32_t)(c-'a'+10);
+        else if (c>='A'&&c<='F') d=(uint32_t)(c-'A'+10); else return 0;
+        v = (v << 4) | d;
+    }
+    p->pos += 4; p->col += 4; *o = v; return 1;
+}
+static void j_utf8(ByteBuf* b, uint32_t cp) {
+    if (cp <= 0x7Fu) ByteBuf_u8(b, cp);
+    else if (cp <= 0x7FFu) { ByteBuf_u8(b, 0xC0u|(cp>>6)); ByteBuf_u8(b, 0x80u|(cp&63u)); }
+    else if (cp <= 0xFFFFu) { ByteBuf_u8(b, 0xE0u|(cp>>12)); ByteBuf_u8(b, 0x80u|((cp>>6)&63u)); ByteBuf_u8(b, 0x80u|(cp&63u)); }
+    else if (cp <= 0x10FFFFu) { ByteBuf_u8(b, 0xF0u|(cp>>18)); ByteBuf_u8(b, 0x80u|((cp>>12)&63u)); ByteBuf_u8(b, 0x80u|((cp>>6)&63u)); ByteBuf_u8(b, 0x80u|(cp&63u)); }
+}
+static char* j_str(JsonParser* p, size_t* ol) {
+    if (p->pos >= p->len || p->src[p->pos] != '"') { j_err(p, "expected quote"); return 0; }
+    p->pos++; p->col++; ByteBuf b = ByteBuf_new(64);
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->src[p->pos];
+        if (c == '"') { p->pos++; p->col++; ByteBuf_u8(&b, 0); if (ol) *ol = (size_t)(b.len - 1); return (char*)b.data; }
+        if (c < 0x20u) { free(b.data); j_err(p, "control char"); return 0; }
+        if (c == '\\') {
+            p->pos++; p->col++; if (p->pos >= p->len) { free(b.data); j_err(p, "bad esc"); return 0; }
+            char e = p->src[p->pos++]; p->col++;
+            if (e=='"'||e=='\\'||e=='/') ByteBuf_u8(&b, e);
+            else if (e=='b') ByteBuf_u8(&b, '\b'); else if (e=='f') ByteBuf_u8(&b, '\f');
+            else if (e=='n') ByteBuf_u8(&b, '\n'); else if (e=='r') ByteBuf_u8(&b, '\r');
+            else if (e=='t') ByteBuf_u8(&b, '\t');
+            else if (e=='u') {
+                uint32_t hi = 0; if (!j_hex4(p, &hi)) { free(b.data); j_err(p, "bad \\u"); return 0; }
+                if (hi >= 0xD800u && hi <= 0xDBFFu) {
+                    if (p->pos + 2 > p->len || p->src[p->pos] != '\\' || p->src[p->pos+1] != 'u') { free(b.data); j_err(p, "missing surrogate"); return 0; }
+                    p->pos += 2; p->col += 2; uint32_t lo = 0;
+                    if (!j_hex4(p, &lo) || lo < 0xDC00u || lo > 0xDFFFu) { free(b.data); j_err(p, "bad surrogate"); return 0; }
+                    j_utf8(&b, 0x10000u + (((hi - 0xD800u) << 10) | (lo - 0xDC00u)));
+                } else if (hi >= 0xDC00u && hi <= 0xDFFFu) { free(b.data); j_err(p, "stray surrogate"); return 0; }
+                else j_utf8(&b, hi);
+            } else { free(b.data); j_err(p, "bad esc"); return 0; }
+        } else { ByteBuf_u8(&b, c); p->pos++; p->col++; }
+    }
+    free(b.data); j_err(p, "unterminated string"); return 0;
+}
+static bool j_push(JsonVal* par, char* k, JsonVal* ch) {
+    if (par->len >= par->cap) {
+        size_t nc = par->cap ? par->cap * 2u : 8u;
+        JsonVal** ni = (JsonVal**)realloc(par->items, nc * sizeof(JsonVal*)); if (!ni) return false; par->items = ni;
+        if (par->kind == JSON_OBJECT) { char** nk = (char**)realloc(par->keys, nc * sizeof(char*)); if (!nk) return false; par->keys = nk; }
+        par->cap = nc;
+    }
+    if (par->kind == JSON_OBJECT) par->keys[par->len] = k;
+    par->items[par->len++] = ch; return true;
+}
+static JsonVal* j_num(JsonParser* p) {
+    size_t st = p->pos; bool flt = false;
+    if (p->src[p->pos] == '-') { p->pos++; p->col++; }
+    if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) { j_err(p, "bad num"); return 0; }
+    if (p->src[p->pos] == '0') { p->pos++; p->col++; if (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) { j_err(p, "leading zero"); return 0; } }
+    else while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) { p->pos++; p->col++; }
+    if (p->pos < p->len && p->src[p->pos] == '.') { flt = true; p->pos++; p->col++; if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) { j_err(p, "bad frac"); return 0; } while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) { p->pos++; p->col++; } }
+    if (p->pos < p->len && (p->src[p->pos]=='e'||p->src[p->pos]=='E')) { flt = true; p->pos++; p->col++; if (p->pos < p->len && (p->src[p->pos]=='+'||p->src[p->pos]=='-')) { p->pos++; p->col++; } if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) { j_err(p, "bad exp"); return 0; } while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) { p->pos++; p->col++; } }
+    size_t nl = p->pos - st; if (nl > 64u) { j_err(p, "num too long"); return 0; }
+    char nb[68]; memcpy(nb, p->src + st, nl); nb[nl] = 0;
+    JsonVal* v = j_new(JSON_NUMBER); if (!v) { j_err(p, "oom"); return 0; }
+    v->nval = strtod(nb, 0); if (!flt) { v->is_int = true; v->ival = (int64_t)strtoll(nb, 0, 10); }
+    return v;
+}
+static JsonVal* j_val(JsonParser* p, int d) {
+    if (d > JSON_MAX_DEPTH) { j_err(p, "max depth"); return 0; }
+    j_ws(p); if (p->pos >= p->len) { j_err(p, "eof"); return 0; }
+    char c = p->src[p->pos];
+    if (c=='n'&&p->pos+4<=p->len&&!memcmp(p->src+p->pos,"null",4)) { p->pos+=4; p->col+=4; return j_new(JSON_NULL); }
+    if (c=='t'&&p->pos+4<=p->len&&!memcmp(p->src+p->pos,"true",4)) { p->pos+=4; p->col+=4; JsonVal* v=j_new(JSON_BOOL); if(v)v->bval=true; return v; }
+    if (c=='f'&&p->pos+5<=p->len&&!memcmp(p->src+p->pos,"false",5)) { p->pos+=5; p->col+=5; JsonVal* v=j_new(JSON_BOOL); if(v)v->bval=false; return v; }
+    if (c=='"') { size_t sl=0; char* s=j_str(p,&sl); if(!s)return 0; JsonVal* v=j_new(JSON_STRING); if(!v){free(s);return 0;} v->sval=s; v->slen=sl; return v; }
+    if (c=='[') {
+        p->pos++; p->col++; JsonVal* a=j_new(JSON_ARRAY); if(!a)return 0; j_ws(p);
+        if (p->pos<p->len && p->src[p->pos]==']') { p->pos++; p->col++; return a; }
+        while (p->pos<p->len) {
+            JsonVal* e=j_val(p,d+1); if(!e||!j_push(a,0,e)){json_free(e);json_free(a);return 0;}
+            j_ws(p); if(p->pos<p->len&&p->src[p->pos]==','){p->pos++;p->col++;j_ws(p);continue;}
+            if(p->pos<p->len&&p->src[p->pos]==']'){p->pos++;p->col++;return a;}
+            json_free(a); j_err(p,"expected , or ]"); return 0;
+        }
+        json_free(a); j_err(p,"unclosed ["); return 0;
+    }
+    if ((unsigned char)c==123u) {
+        p->pos++; p->col++; JsonVal* o=j_new(JSON_OBJECT); if(!o)return 0; j_ws(p);
+        if (p->pos<p->len && (unsigned char)p->src[p->pos]==125u) { p->pos++; p->col++; return o; }
+        while (p->pos<p->len) {
+            j_ws(p); char* k=j_str(p,0); if(!k){json_free(o);return 0;}
+            j_ws(p); if(p->pos>=p->len||p->src[p->pos]!=':'){free(k);json_free(o);j_err(p,"expected :");return 0;}
+            p->pos++; p->col++; JsonVal* v=j_val(p,d+1); if(!v||!j_push(o,k,v)){free(k);json_free(v);json_free(o);return 0;}
+            j_ws(p); if(p->pos<p->len&&p->src[p->pos]==','){p->pos++;p->col++;continue;}
+            if(p->pos<p->len&&(unsigned char)p->src[p->pos]==125u){p->pos++;p->col++;return o;}
+            json_free(o); j_err(p,"expected , or close brace"); return 0;
+        }
+        json_free(o); j_err(p,"unclosed object"); return 0;
+    }
+    if (c=='-'||isdigit((unsigned char)c)) return j_num(p);
+    j_err(p, "unexpected token"); return 0;
+}
+
+fn json_doc_parse(raw: char*, out_err: JsonErr*) -> JsonVal* {
+    JsonParser p; memset(&p, 0, sizeof(p)); p.err.ok=true; p.line=1; p.col=1;
+    if (!raw) { j_err(&p, "null"); if (out_err) *out_err = p.err; return 0; }
+    p.src = raw; p.len = strlen(raw);
+    if (p.len > JSON_MAX_BYTES) { j_err(&p, "too large"); if (out_err) *out_err = p.err; return 0; }
+    JsonVal* r = j_val(&p, 0);
+    if (r) { j_ws(&p); if (p.pos != p.len) { json_free(r); r = 0; j_err(&p, "trailing data"); } }
+    if (out_err) *out_err = p.err; return r;
+}
+fn json_obj_get(o: JsonVal*, k: char*) -> JsonVal* {
+    if (!o || o->kind != JSON_OBJECT || !k) return 0;
+    for (size_t i = 0; i < o->len; i++) if (o->keys[i] && strcmp(o->keys[i], k) == 0) return o->items[i];
+    return 0;
+}
+fn json_arr_get(a: JsonVal*, i: size_t) -> JsonVal* { return (!a || a->kind != JSON_ARRAY || i >= a->len) ? 0 : a->items[i]; }
+
+fn json_escape_append(out: ByteBuf*, s: char*) {
+    ByteBuf_u8(out, '"'); const unsigned char* u = (const unsigned char*)(s ? s : "");
+    while (*u) {
+        unsigned char c = *u++;
+        if (c=='"'||c=='\\') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,c); }
+        else if (c=='\n') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,'n'); }
+        else if (c=='\r') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,'r'); }
+        else if (c=='\t') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,'t'); }
+        else if (c=='\b') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,'b'); }
+        else if (c=='\f') { ByteBuf_u8(out,'\\'); ByteBuf_u8(out,'f'); }
+        else if (c < 0x20u) { char h[8]; snprintf(h,8,"\\u%04x",(unsigned)c); for(int k=0;h[k];k++) ByteBuf_u8(out,h[k]); }
+        else ByteBuf_u8(out, c);
+    }
+    ByteBuf_u8(out, '"');
+}
+static void j_ser(JsonVal* v, ByteBuf* out) {
+    if (!v || v->kind == JSON_NULL) { const char* s="null"; for(int i=0;s[i];i++) ByteBuf_u8(out,s[i]); return; }
+    if (v->kind == JSON_BOOL) { const char* s=v->bval?"true":"false"; for(int i=0;s[i];i++) ByteBuf_u8(out,s[i]); return; }
+    if (v->kind == JSON_NUMBER) { char nb[64]; if(v->is_int) snprintf(nb,64,"%lld",(long long)v->ival); else snprintf(nb,64,"%.15g",v->nval); for(int i=0;nb[i];i++) ByteBuf_u8(out,nb[i]); return; }
+    if (v->kind == JSON_STRING) { json_escape_append(out, v->sval); return; }
+    if (v->kind == JSON_ARRAY) { ByteBuf_u8(out,'['); for(size_t i=0;i<v->len;i++){if(i)ByteBuf_u8(out,',');j_ser(v->items[i],out);} ByteBuf_u8(out,']'); return; }
+    ByteBuf_u8(out,123); for(size_t i=0;i<v->len;i++){if(i)ByteBuf_u8(out,',');json_escape_append(out,v->keys[i]);ByteBuf_u8(out,':');j_ser(v->items[i],out);} ByteBuf_u8(out,125);
+}
+fn json_doc_stringify(v: JsonVal*) -> String { ByteBuf b = ByteBuf_new(128); j_ser(v, &b); ByteBuf_u8(&b, 0); String s = { (char*)b.data, b.len - 1 }; return s; }
+fn json_wsod_embed(ast: ByteBuf*, txt: char*) -> bool {
+    JsonErr er; JsonVal* d = json_doc_parse(txt, &er); if (!d) return false;
+    String s = json_doc_stringify(d); wsod_emit_node(ast, WSOD_NODE_JSON, 0, 0, s.data); free(s.data); json_free(d); return true;
+}
+fn json_selftest(void) -> int {
+    const char* sample = "[\x7b\"n\":\"a\\nb\",\"v\":2,\"ok\":true,\"e\":\"\\uD83D\\uDE00\"\x7d]";
+    JsonErr er; JsonVal* r = json_doc_parse((char*)sample, &er);
+    if (!r || !er.ok || r->len != 1) return 1;
+    JsonVal* o = json_arr_get(r, 0); JsonVal* em = json_obj_get(o, "e");
+    if (!em || em->slen != 4 || (uint8_t)em->sval[0] != 0xF0u) { json_free(r); return 1; }
+    String s = json_doc_stringify(r); JsonVal* rt = json_doc_parse(s.data, &er); free(s.data); json_free(r);
+    if (!rt || !er.ok) return 1; json_free(rt);
+    char dp[200]; memset(dp,'[',90); memset(dp+90,']',90); dp[180]=0;
+    if (json_doc_parse("[1,]",&er) || json_doc_parse("01",&er) || json_doc_parse(dp,&er)) return 1;
+    printf("[json] selftest OK (RFC 8259, surrogates, roundtrip, depth-cap)\n"); return 0;
+}
+fn json_cli(argc: int, argv: char**) -> int {
+    if (argc < 2 || strcmp(argv[1], "selftest") == 0) return json_selftest();
+    if (argc >= 3 && (strcmp(argv[1],"validate")==0 || strcmp(argv[1],"fmt")==0 || (strcmp(argv[1],"get")==0 && argc>=4))) {
+        Result r = file_read(argv[2]); if (!r.is_ok) return 1;
+        JsonErr er; JsonVal* d = json_doc_parse(r.value, &er); free(r.value);
+        if (!d) { fprintf(stderr, "json %d:%d: %s\n", er.line, er.col, er.msg); return 1; }
+        if (strcmp(argv[1],"validate")==0) printf("VALID JSON: %s\n", argv[2]);
+        else if (strcmp(argv[1],"fmt")==0) { String s=json_doc_stringify(d); printf("%s\n",s.data); free(s.data); }
+        else { JsonVal* h=json_obj_get(d,argv[3]); if(!h){json_free(d);return 1;} String s=json_doc_stringify(h); printf("%s\n",s.data); free(s.data); }
+        json_free(d); return 0;
+    }
+    printf("usage: sodiumplus json <selftest | validate <f> | fmt <f> | get <f> <key>>\n"); return 0;
+}

@@ -1,0 +1,109 @@
+// WebSod Hardware-Backed DRM / TEE Layer (honest probe + fail-closed WDRM v2)
+// Note: Widevine L1 / PlayReady SL3000 / FairPlay require vendor-signed TAs & OEM keys.
+import websod;
+import sdp_crypto;
+#include <dlfcn.h>
+
+#define WSOD_TEE_NONE 0
+#define WSOD_TEE_MEDIADRM 1
+#define WSOD_TEE_TPM2 2
+#define WSOD_TEE_PKCS11 3
+#define WSOD_DRM_OK 0
+#define WSOD_DRM_ERR_NO_HW 1
+#define WSOD_DRM_ERR_AUTH 2
+#define WSOD_DRM_ERR_TIME 3
+#define WSOD_DRM_ERR_ROLLBK 4
+#define WSOD_DRM_ERR_DEVICE 5
+#define WSOD_DRM_ERR_IO 6
+
+struct WdrmPolicy {
+    not_before_unix: uint64_t, not_after_unix: uint64_t, min_counter: uint64_t,
+    device_tag8: uint8_t[8], require_hw: bool,
+}
+
+fn hwdrm_detect_tee(pkcs11: char*) -> int {
+    if (pkcs11 && pkcs11[0]) { void* h=dlopen(pkcs11,RTLD_LAZY); if(h){void* s=dlsym(h,"C_GetFunctionList");dlclose(h);if(s)return WSOD_TEE_PKCS11;} }
+    void* hm=dlopen("libmediandk.so",RTLD_LAZY); if(hm){void* s=dlsym(hm,"AMediaDrm_createByUUID");dlclose(hm);if(s)return WSOD_TEE_MEDIADRM;}
+    void* ht=dlopen("libtss2-esys.so.0",RTLD_LAZY); if(ht){void* s=dlsym(ht,"Esys_Initialize");dlclose(ht);if(s)return WSOD_TEE_TPM2;}
+    return WSOD_TEE_NONE;
+}
+static void wd_put64(uint8_t* p, uint64_t v) { for (int i=0;i<8;i++) p[i]=(uint8_t)(v>>(i*8)); }
+static uint64_t wd_get64(const uint8_t* p) { uint64_t v=0; for (int i=0;i<8;i++) v|=((uint64_t)p[i])<<(i*8); return v; }
+fn hwdrm_device_tag(id: char*, out8: uint8_t*) {
+    if (!id || !id[0]) { memset(out8, 0, 8); return; }
+    uint8_t h[32]; sdp_sha256((uint8_t*)id, strlen(id), h); memcpy(out8, h, 8); sdp_memzero(h, 32);
+}
+static uint64_t wd_rd_ctr(const char* p) {
+    if (!p || !p[0]) return 0; int fd=open(p,O_RDONLY|O_NOFOLLOW); if(fd<0)return 0;
+    uint8_t b[8]={0}; ssize_t r=read(fd,b,8); close(fd); return r==8?wd_get64(b):0;
+}
+static bool wd_wr_ctr(const char* p, uint64_t v) {
+    if (!p || !p[0]) return true; int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600); if(fd<0)return false;
+    uint8_t b[8]; wd_put64(b,v); ssize_t w=write(fd,b,8); close(fd); return w==8;
+}
+
+fn hwdrm_seal(path: char*, data: uint8_t*, len: int64_t, mk32: uint8_t*, pol: WdrmPolicy*, pkcs11: char*) -> int {
+    if (!path || !mk32 || !pol || len < 0 || len > 67108864) return WSOD_DRM_ERR_IO;
+    int tee = hwdrm_detect_tee(pkcs11);
+    if (pol->require_hw && tee == WSOD_TEE_NONE) return WSOD_DRM_ERR_NO_HW;
+    uint8_t nonce[12]; if (!rng_bytes(nonce, 12)) return WSOD_DRM_ERR_IO;
+    uint8_t hdr[52]; memset(hdr, 0, 52);
+    hdr[0]='W';hdr[1]='D';hdr[2]='R';hdr[3]='M';hdr[4]=2;hdr[5]=(uint8_t)tee;
+    memcpy(hdr+8,nonce,12); wd_put64(hdr+20,pol->not_before_unix); wd_put64(hdr+28,pol->not_after_unix);
+    wd_put64(hdr+36,pol->min_counter); memcpy(hdr+44,pol->device_tag8,8);
+    uint8_t cek[32]; const char* info="WebSod-WDRM-v2-CEK";
+    if (!sdp_hkdf_sha256(nonce,12,mk32,32,(uint8_t*)info,strlen(info),cek,32)) return WSOD_DRM_ERR_IO;
+    uint8_t* ct = (uint8_t*)malloc((size_t)len+1); if(!ct){sdp_memzero(cek,32);return WSOD_DRM_ERR_IO;}
+    if (len>0 && data) memcpy(ct, data, (size_t)len);
+    uint8_t tag[16]; wsod_aes_gcm_seal(cek, 32, nonce, hdr, 52, ct, len, tag); sdp_memzero(cek, 32);
+    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW, 0600);
+    bool ok = (fd>=0 && write(fd,hdr,52)==52 && (len==0||write(fd,ct,(size_t)len)==len) && write(fd,tag,16)==16);
+    if (fd>=0) close(fd); sdp_memzero(ct,(size_t)len+1); free(ct);
+    return ok ? WSOD_DRM_OK : WSOD_DRM_ERR_IO;
+}
+fn hwdrm_open(path: char*, mk32: uint8_t*, now_u: uint64_t, dev_id: char*, ctr_p: char*, req_hw: bool, pkcs11: char*, out: ByteBuf*) -> int {
+    if (!path || !mk32 || !out) return WSOD_DRM_ERR_IO;
+    if (req_hw && hwdrm_detect_tee(pkcs11) == WSOD_TEE_NONE) return WSOD_DRM_ERR_NO_HW;
+    int fd = open(path, O_RDONLY|O_NOFOLLOW); if (fd < 0) return WSOD_DRM_ERR_IO;
+    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<68 || st.st_size>67109000) { close(fd); return WSOD_DRM_ERR_IO; }
+    size_t sz=(size_t)st.st_size; uint8_t* raw=(uint8_t*)malloc(sz); if(!raw){close(fd);return WSOD_DRM_ERR_IO;}
+    if ((size_t)read(fd,raw,sz)!=sz) { sdp_memzero(raw,sz);free(raw);close(fd);return WSOD_DRM_ERR_IO; } close(fd);
+    if (memcmp(raw,"WDRM",4)!=0 || raw[4]!=2) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_AUTH; }
+    size_t plen=sz-68u; uint8_t* nonce=raw+8; uint8_t cek[32]; const char* info="WebSod-WDRM-v2-CEK";
+    if (!sdp_hkdf_sha256(nonce,12,mk32,32,(uint8_t*)info,strlen(info),cek,32)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_IO; }
+    bool ok = wsod_aes_gcm_open(cek, 32, nonce, raw, 52, raw+52, (int64_t)plen, raw+52+plen);
+    sdp_memzero(cek, 32); if (!ok) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_AUTH; }
+    uint64_t nb=wd_get64(raw+20), na=wd_get64(raw+28), ctr=wd_get64(raw+36);
+    if ((nb && now_u<nb)||(na && now_u>na)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_TIME; }
+    uint8_t ed[8]; uint8_t z8[8]={0}; hwdrm_device_tag(dev_id, ed);
+    if (!sdp_ct_eq(raw+44,z8,8) && !sdp_ct_eq(raw+44,ed,8)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_DEVICE; }
+    if (ctr_p && ctr_p[0]) { if (ctr < wd_rd_ctr(ctr_p)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_ROLLBK; } wd_wr_ctr(ctr_p, ctr); }
+    *out = ByteBuf_new((int64_t)plen + 1);
+    for (size_t i = 0; i < plen; i++) ByteBuf_u8(out, raw[52+i]);
+    sdp_memzero(raw,sz); free(raw); return WSOD_DRM_OK;
+}
+fn hwdrm_info(void) -> int {
+    int t = hwdrm_detect_tee("");
+    printf("WebSod HW-DRM TEE: %s\n", t==1?"MediaDrm":(t==2?"TPM2":(t==3?"PKCS11":"NONE (fail-closed in require_hw mode)")));
+    printf("  note: Widevine L1 / PlayReady SL3000 / FairPlay require vendor-signed TAs.\n");
+    return 0;
+}
+fn hwdrm_selftest(void) -> int {
+    uint8_t mk[32]; for (int i=0;i<32;i++) mk[i]=(uint8_t)(i*9+1);
+    WdrmPolicy p; memset(&p,0,sizeof(p)); p.not_before_unix=1700000000ULL; p.not_after_unix=1900000000ULL; p.min_counter=5ULL;
+    hwdrm_device_tag("dev1", p.device_tag8); p.require_hw = true;
+    char f1[]="/tmp/.wd1_XXXXXX"; int d1=mkstemp(f1); if(d1<0)return 1; close(d1);
+    char fc[]="/tmp/.wdc_XXXXXX"; int dc=mkstemp(fc); if(dc<0){unlink(f1);return 1;} close(dc);
+    if (hwdrm_detect_tee("")==WSOD_TEE_NONE && hwdrm_seal(f1,(uint8_t*)"X",1,mk,&p,"")!=WSOD_DRM_ERR_NO_HW) { unlink(f1);unlink(fc);return 1; }
+    p.require_hw = false;
+    if (hwdrm_seal(f1,(uint8_t*)"SECRET",6,mk,&p,"") != WSOD_DRM_OK) { unlink(f1);unlink(fc);return 1; }
+    ByteBuf out; memset(&out,0,sizeof(out));
+    if (hwdrm_open(f1,mk,1600000000ULL,"dev1",fc,false,"",&out)!=WSOD_DRM_ERR_TIME) { unlink(f1);unlink(fc);return 1; }
+    if (hwdrm_open(f1,mk,1800000000ULL,"bad",fc,false,"",&out)!=WSOD_DRM_ERR_DEVICE) { unlink(f1);unlink(fc);return 1; }
+    if (hwdrm_open(f1,mk,1800000000ULL,"dev1",fc,false,"",&out)!=WSOD_DRM_OK || out.len!=6 || memcmp(out.data,"SECRET",6)!=0) { unlink(f1);unlink(fc);return 1; }
+    free(out.data); p.min_counter=4ULL;
+    hwdrm_seal(f1,(uint8_t*)"OLD",3,mk,&p,"");
+    bool rb_ok = (hwdrm_open(f1,mk,1800000000ULL,"dev1",fc,false,"",&out)==WSOD_DRM_ERR_ROLLBK);
+    unlink(f1); unlink(fc); if (!rb_ok) return 1;
+    printf("[websod-hwdrm] selftest OK (fail-closed TEE, HKDF+GCM, time/device/rollback, header-strip)\n"); return 0;
+}

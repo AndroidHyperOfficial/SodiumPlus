@@ -1,6 +1,7 @@
 // Compiler Tooling Extensions (sdp_tools_ext.sdp): lint (-Wall), sign/verify, lsp
 
 import sdp_std;
+import sdp_crypto;
 
 static uint64_t tx_fnv64(const uint8_t* data, int64_t len, uint64_t seed) {
     uint64_t h = seed;
@@ -37,11 +38,8 @@ fn tx_sign_file(path: char*, key_str: char*) -> int {
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t* raw = (uint8_t*)malloc((size_t)sz + 1); if (!raw) { fclose(f); return 1; }
     fread(raw, 1, (size_t)sz, f); fclose(f);
-    uint64_t ks = tx_fnv64((const uint8_t*)key_str, (int64_t)strlen(key_str), 14695981039346656037ULL);
-    uint64_t h1 = tx_fnv64(raw, (int64_t)sz, ks);
-    uint64_t h2 = tx_fnv64(raw, (int64_t)sz, ks ^ 0x9E3779B97F4A7C15ULL);
-    free(raw);
-    printf("sig(%s): %016llx%016llx (%ld bytes)\n", path, (unsigned long long)h1, (unsigned long long)h2, sz);
+    uint8_t mac[32]; sdp_hmac_sha256((uint8_t*)key_str, strlen(key_str), raw, (size_t)sz, mac); free(raw);
+    printf("sig(%s): ", path); for (int i=0;i<32;i++) printf("%02x", mac[i]); printf(" (%ld bytes)\n", sz);
     return 0;
 }
 

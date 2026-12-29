@@ -127,6 +127,7 @@ static void hs_html_escape(const char* in, char* out, size_t max_n) {
         else if (c == '>') { memcpy(out + w, "&gt;", 4); w += 4; }
         else if (c == '&') { memcpy(out + w, "&amp;", 5); w += 5; }
         else if (c == '"') { memcpy(out + w, "&quot;", 6); w += 6; }
+        else if (c == '\'') { memcpy(out + w, "&#39;", 5); w += 5; }
         else out[w++] = c;
     }
     out[w] = '\0';
@@ -177,10 +178,7 @@ static bool hs_extract_token_q(const char* query, char* out, size_t max_n) {
 static void hs_gen_token(char* out33) {
     uint8_t r[16];
     const char* hex = "0123456789abcdef";
-    if (!rng_bytes(r, 16)) {
-        uint64_t t = (uint64_t)time_now_ms() ^ ((uint64_t)getpid() << 20);
-        for (int i = 0; i < 16; i++) { t = t * 6364136223846793005ULL + 1442695040888963407ULL; r[i] = (uint8_t)(t >> 32); }
-    }
+    if (!rng_bytes(r, 16)) { fprintf(stderr, "host-server: CSPRNG failed\n"); exit(1); }
     for (int i = 0; i < 16; i++) {
         out33[i * 2]     = hex[r[i] >> 4];
         out33[i * 2 + 1] = hex[r[i] & 15];
@@ -239,10 +237,12 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
     addr.sin_addr.s_addr = INADDR_ANY;
 
     bool check_host_hdr = false;
+    for (int k = 0; host_arg[k]; k++) if (host_arg[k] >= 'A' && host_arg[k] <= 'Z') host_arg[k] = (char)(host_arg[k] + 32);
     if (got_host && strcmp(host_arg, "0.0.0.0") != 0 && host_arg[0] != '\0') {
         check_host_hdr = true;
         struct in_addr ina;
         if (inet_pton(AF_INET, host_arg, &ina) == 1) addr.sin_addr = ina;
+        else inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     }
 
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {

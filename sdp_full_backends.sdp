@@ -250,7 +250,8 @@ static bool fb_wrap_elf64(ByteBuf* code, uint16_t em, uint8_t data_enc, uint8_t 
         if (has_note) {
             ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,4); ByteBuf_u64_le(&e,(int64_t)note_off);
             ByteBuf_u64_le(&e,(int64_t)(vbase+note_off)); ByteBuf_u64_le(&e,(int64_t)(vbase+note_off));
-            ByteBuf_u64_le(&e,28); ByteBuf_u64_le(&e,28); ByteBuf_u64_le(&e,4);
+            uint32_t nl_p = (uint32_t)strlen(note_name) + 1u; uint32_t nsz_p = 12u + ((nl_p + 3u) & ~3u) + 4u;
+            ByteBuf_u64_le(&e,(int64_t)nsz_p); ByteBuf_u64_le(&e,(int64_t)nsz_p); ByteBuf_u64_le(&e,4);
         }
     } else {
         fb_u32_be(&e, 0x7F454C46u); ByteBuf_u8(&e,2); ByteBuf_u8(&e,2); ByteBuf_u8(&e,1); ByteBuf_u8(&e,osabi);
@@ -404,6 +405,21 @@ static bool fb_gen_x64(FbState* s, const char* os_name, const char* out_path) {
             else if(in->op==FB_STB){x64_mov_r_mem(&c,0,5,-(in->a+1)*8);x64_mov_r_mem(&c,1,5,-(in->b+1)*8);x64_add_rr(&c,0,1);x64_mov_r_mem(&c,2,5,-(in->d+1)*8);ByteBuf_u8(&c,0x88);ByteBuf_u8(&c,0x10);}
             else if(in->op==FB_ALLOC){x64_mov_r_mem(&c,0,5,-(in->a+1)*8);x64_add_r_imm32(&c,0,7);x64_mov_r_imm64(&c,1,-8);x64_and_rr(&c,0,1);x64_mov_mem_r(&c,5,-(in->d+1)*8,15);x64_add_rr(&c,15,0);}
             else if(in->op==FB_STR){st_off[sc]=(int)x64_lea_rip(&c,0);st_ro[sc++]=in->a;x64_mov_mem_r(&c,5,-(in->d+1)*8,0);}
+            else if(in->op==FB_SAYI && !is_uefi){
+                x64_mov_r_mem(&c,0,5,-(in->a+1)*8); x64_sub_r_imm32(&c,4,32);
+                x64_lea_disp32(&c,1,4,31); ByteBuf_u8(&c,0xC6); ByteBuf_u8(&c,0x01); ByteBuf_u8(&c,10);
+                x64_xor_rr(&c,8,8); x64_cmp_r_imm32(&c,0,0); int64_t sn=x64_jge_rel32(&c);
+                x64_mov_r_imm32(&c,8,1); ByteBuf_u8(&c,0x48); ByteBuf_u8(&c,0xF7); ByteBuf_u8(&c,0xD8);
+                ByteBuf_patch_u32_le(&c,sn,(int64_t)c.len-(sn+4)); x64_mov_r_imm32(&c,9,10);
+                int64_t lt=c.len; ByteBuf_u8(&c,0x48); ByteBuf_u8(&c,0xFF); ByteBuf_u8(&c,0xC9); x64_idiv_r(&c,9);
+                ByteBuf_u8(&c,0x80); ByteBuf_u8(&c,0xC2); ByteBuf_u8(&c,48); ByteBuf_u8(&c,0x88); ByteBuf_u8(&c,0x11);
+                x64_cmp_r_imm32(&c,0,0); int64_t lj=x64_jnz_rel32(&c); ByteBuf_patch_u32_le(&c,lj,lt-(lj+4));
+                x64_cmp_r_imm32(&c,8,0); int64_t sm=x64_jz_rel32(&c);
+                ByteBuf_u8(&c,0x48); ByteBuf_u8(&c,0xFF); ByteBuf_u8(&c,0xC9); ByteBuf_u8(&c,0xC6); ByteBuf_u8(&c,0x01); ByteBuf_u8(&c,45);
+                ByteBuf_patch_u32_le(&c,sm,(int64_t)c.len-(sm+4));
+                x64_lea_disp32(&c,2,4,32); x64_sub_rr(&c,2,1); x64_mov_rr(&c,6,1); x64_mov_r_imm32(&c,7,1);
+                x64_mov_r_imm32(&c,0,sys_write); x64_syscall(&c); x64_add_r_imm32(&c,4,32);
+            }
             else if(in->op==FB_SAYS && !is_uefi){
                 x64_mov_r_mem(&c,6,5,-(in->a+1)*8); x64_xor_rr(&c,2,2);
                 int sl=(int)c.len; x64_mov_rr(&c,0,6); x64_add_rr(&c,0,2); ByteBuf_u8(&c,0x0F); ByteBuf_u8(&c,0xB6); ByteBuf_u8(&c,0x00);
@@ -426,7 +442,7 @@ static bool fb_gen_x64(FbState* s, const char* os_name, const char* out_path) {
     bool ok=false;
     if(is_uefi) ok=fb_wrap_uefi_pe(&c,0,out_path);
     else if(is_mac) ok=fb_wrap_macho64(&c,0,out_path);
-    else if(strcmp(os_name,"freebsd")==0) ok=fb_wrap_elf64(&c,0x3E,1,9,"",0,0x400000,out_path);
+    else if(strcmp(os_name,"freebsd")==0) ok=fb_wrap_elf64(&c,0x3E,1,9,"FreeBSD",0,0x400000,out_path);
     else if(strcmp(os_name,"openbsd")==0) ok=fb_wrap_elf64(&c,0x3E,1,12,"OpenBSD",0,0x400000,out_path);
     else if(strcmp(os_name,"netbsd")==0)  ok=fb_wrap_elf64(&c,0x3E,1,2,"NetBSD",0,0x400000,out_path);
     else if(strcmp(os_name,"dragonfly")==0) ok=fb_wrap_elf64(&c,0x3E,1,9,"DragonFly",0,0x400000,out_path);
@@ -488,6 +504,28 @@ static bool fb_gen_a64(FbState* s, const char* os_name, const char* out_path) {
             else if(in->op==FB_STB){a64_ldr(&c,0,29,16+in->a*8);a64_ldr(&c,1,29,16+in->b*8);a64_add_rrr(&c,0,0,1);a64_ldr(&c,2,29,16+in->d*8);a64_strb(&c,2,0);}
             else if(in->op==FB_ALLOC){a64_ldr(&c,0,29,16+in->a*8);a64_add_imm(&c,0,0,7);a64_mov_imm64(&c,1,-8);a64_and_rrr(&c,0,0,1);a64_str(&c,27,29,16+in->d*8);a64_add_rrr(&c,27,27,0);}
             else if(in->op==FB_STR){st_off[sc]=(int)c.len;st_ro[sc++]=in->a;a64_adr(&c,0,0);a64_str(&c,0,29,16+in->d*8);}
+            else if(in->op==FB_SAYS && !is_uefi){
+                a64_ldr(&c,1,29,16+in->a*8); a64_movz(&c,2,0,0);
+                int sl=(int)c.len; a64_add_rrr(&c,3,1,2); a64_ldrb(&c,4,3); a64_cmp_imm(&c,4,0);
+                int se=(int)c.len; a64_b_cond(&c,0,0); a64_add_imm(&c,2,2,1); a64_b(&c,sl-(int)c.len);
+                ByteBuf_patch_u32_le(&c,se,(int64_t)(0x54000000u|(((uint32_t)(((int)c.len-se)/4)&0x7FFFFu)<<5)));
+                a64_movz(&c,0,1,0);
+                if(is_dar){a64_movz(&c,16,4,0);a64_insn(&c,0xD4001001u);} else{a64_movz(&c,8,4,0);a64_svc0(&c);}
+            }
+            else if(in->op==FB_SAYI && !is_uefi){
+                a64_ldr(&c,0,29,16+in->a*8); a64_sub_imm(&c,31,31,32); a64_add_imm(&c,1,31,31);
+                a64_movz(&c,2,10,0); a64_strb(&c,2,1); a64_movz(&c,5,0,0); a64_cmp_imm(&c,0,0);
+                int sn=(int)c.len; a64_b_cond(&c,0xA,0); a64_movz(&c,5,1,0); a64_sub_rrr(&c,0,31,0);
+                ByteBuf_patch_u32_le(&c,sn,(int64_t)(0x5400000Au|(((uint32_t)(((int)c.len-sn)/4)&0x7FFFFu)<<5)));
+                a64_movz(&c,3,10,0); int lt=(int)c.len; a64_sub_imm(&c,1,1,1); a64_sdiv_rrr(&c,4,0,3); a64_msub(&c,2,4,3,0);
+                a64_add_imm(&c,2,2,48); a64_strb(&c,2,1); a64_mov_rr(&c,0,4); a64_cmp_imm(&c,0,0); a64_b_cond(&c,1,lt-(int)c.len);
+                a64_cmp_imm(&c,5,0); int sm=(int)c.len; a64_b_cond(&c,0,0);
+                a64_sub_imm(&c,1,1,1); a64_movz(&c,2,45,0); a64_strb(&c,2,1);
+                ByteBuf_patch_u32_le(&c,sm,(int64_t)(0x54000000u|(((uint32_t)(((int)c.len-sm)/4)&0x7FFFFu)<<5)));
+                a64_add_imm(&c,2,31,32); a64_sub_rrr(&c,2,2,1); a64_movz(&c,0,1,0);
+                if(is_dar){a64_movz(&c,16,4,0);a64_insn(&c,0xD4001001u);} else{a64_movz(&c,8,4,0);a64_svc0(&c);}
+                a64_add_imm(&c,31,31,32);
+            }
             else if(in->op==FB_ARG){if(in->d>=0&&in->d<6){arg_r[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
             else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<6;ai++)a64_ldr(&c,ai,29,16+arg_r[ai]*8);cl_off[cc]=(int)c.len;cl_fn[cc++]=in->a;a64_bl(&c,0);a64_str(&c,0,29,16+in->d*8);na=0;}
             else if(in->op==FB_RET){a64_ldr(&c,0,29,16+in->a*8);a64_ldr(&c,29,31,0);a64_ldr(&c,30,31,8);a64_add_imm(&c,31,31,fsz);a64_ret(&c);}
@@ -507,7 +545,7 @@ static bool fb_gen_a64(FbState* s, const char* os_name, const char* out_path) {
     bool ok=false;
     if(is_uefi) ok=fb_wrap_uefi_pe(&c,1,out_path);
     else if(is_dar) ok=fb_wrap_macho64(&c,1,out_path);
-    else if(strcmp(os_name,"freebsd")==0) ok=fb_wrap_elf64(&c,0xB7,1,9,"",0,0x400000,out_path);
+    else if(strcmp(os_name,"freebsd")==0) ok=fb_wrap_elf64(&c,0xB7,1,9,"FreeBSD",0,0x400000,out_path);
     else if(strcmp(os_name,"openbsd")==0) ok=fb_wrap_elf64(&c,0xB7,1,12,"OpenBSD",0,0x400000,out_path);
     else if(strcmp(os_name,"netbsd")==0)  ok=fb_wrap_elf64(&c,0xB7,1,2,"NetBSD",0,0x400000,out_path);
     else ok=fb_wrap_elf64(&c,0xB7,1,0,"",0,0x400000,out_path);
@@ -584,6 +622,7 @@ static bool fb_gen_m68k_os(FbState* s, int is_atari, const char* out_path) {
 // =========================================================================
 // FULL SPARC64 BIG-ENDIAN ELF64 EMITTER (EM_SPARCV9 = 43)
 // =========================================================================
+static uint32_t fb_sp_bias(int ix) { return (uint32_t)(2047 - (ix + 1) * 8) & 0x1FFFu; }
 static bool fb_gen_sparc64(FbState* s, const char* out_path) {
     ByteBuf c=ByteBuf_new(16384);
     int cl_main=(int)c.len; fb_u32_be(&c,0x40000000u); fb_u32_be(&c,0x01000000u);
@@ -595,35 +634,41 @@ static bool fb_gen_sparc64(FbState* s, const char* out_path) {
         FbFn* fn=&s->fns[fi]; fn->off=(int32_t)c.len;
         int fsz=(fn->nlocals*8+192+15)&~15;
         fb_u32_be(&c,0x9DE3A000u|((uint32_t)(-fsz)&0x1FFFu)); // save %sp, -fsz, %sp
-        for(int p=0;p<fn->nparams&&p<6;p++) fb_u32_be(&c,0xC077A000u|((uint32_t)(24+p)<<25)|((uint32_t)(-(p+1)*8)&0x1FFFu));
+        for(int p=0;p<fn->nparams&&p<6;p++) fb_u32_be(&c,0xC077A000u|((uint32_t)(24+p)<<25)|fb_sp_bias(p));
         int args[8]; int na=0;
         for(int k=fn->start_ir;k<fn->end_ir;k++){
             FbIns* in=&s->ir[k];
             if(in->op==FB_LBL){if(in->d>=0&&in->d<512)lbl_off[in->d]=(int)c.len;}
-            else if(in->op==FB_IMM){fb_u32_be(&c,0x03000000u|(((uint32_t)in->a>>10)&0x3FFFFFu));fb_u32_be(&c,0x82106000u|((uint32_t)in->a&0x3FFu));fb_u32_be(&c,0xC277A000u|((uint32_t)(-(in->d+1)*8)&0x1FFFu));}
-            else if(in->op==FB_MOV){fb_u32_be(&c,0xC25FA000u|((uint32_t)(-(in->a+1)*8)&0x1FFFu));fb_u32_be(&c,0xC277A000u|((uint32_t)(-(in->d+1)*8)&0x1FFFu));}
+            else if(in->op==FB_IMM){fb_u32_be(&c,0x03000000u|(((uint32_t)in->a>>10)&0x3FFFFFu));fb_u32_be(&c,0x82106000u|((uint32_t)in->a&0x3FFu));fb_u32_be(&c,0xC277A000u|fb_sp_bias(in->d));}
+            else if(in->op==FB_MOV){fb_u32_be(&c,0xC25FA000u|fb_sp_bias(in->a));fb_u32_be(&c,0xC277A000u|fb_sp_bias(in->d));}
             else if(in->op>=FB_ADD&&in->op<=FB_XOR){
-                fb_u32_be(&c,0xC25FA000u|((uint32_t)(-(in->a+1)*8)&0x1FFFu));
-                fb_u32_be(&c,0xC45FA000u|((uint32_t)(-(in->b+1)*8)&0x1FFFu));
-                uint32_t op3=0; if(in->op==FB_SUB)op3=4; else if(in->op==FB_MUL)op3=9; else if(in->op==FB_DIV)op3=0x2D;
-                else if(in->op==FB_AND)op3=1; else if(in->op==FB_OR)op3=2; else if(in->op==FB_XOR)op3=3;
-                else if(in->op==FB_SHL)op3=0x25; else if(in->op==FB_SHR)op3=0x27;
-                fb_u32_be(&c,(2u<<30)|(1u<<25)|(op3<<19)|(1u<<14)|((in->op==FB_SHL||in->op==FB_SHR)?(1u<<12):0u)|2u);
-                fb_u32_be(&c,0xC277A000u|((uint32_t)(-(in->d+1)*8)&0x1FFFu));
+                fb_u32_be(&c,0xC25FA000u|fb_sp_bias(in->a));
+                fb_u32_be(&c,0xC45FA000u|fb_sp_bias(in->b));
+                if(in->op==FB_MOD){
+                    fb_u32_be(&c,(2u<<30)|(3u<<25)|(0x2Du<<19)|(1u<<14)|2u);
+                    fb_u32_be(&c,(2u<<30)|(3u<<25)|(9u<<19)|(3u<<14)|2u);
+                    fb_u32_be(&c,(2u<<30)|(1u<<25)|(4u<<19)|(1u<<14)|3u);
+                } else {
+                    uint32_t op3=0; if(in->op==FB_SUB)op3=4; else if(in->op==FB_MUL)op3=9; else if(in->op==FB_DIV)op3=0x2D;
+                    else if(in->op==FB_AND)op3=1; else if(in->op==FB_OR)op3=2; else if(in->op==FB_XOR)op3=3;
+                    else if(in->op==FB_SHL)op3=0x25; else if(in->op==FB_SHR)op3=0x27;
+                    fb_u32_be(&c,(2u<<30)|(1u<<25)|(op3<<19)|(1u<<14)|((in->op==FB_SHL||in->op==FB_SHR)?(1u<<12):0u)|2u);
+                }
+                fb_u32_be(&c,0xC277A000u|fb_sp_bias(in->d));
             } else if(in->op==FB_CMP){
-                fb_u32_be(&c,0xC25FA000u|((uint32_t)(-(in->a+1)*8)&0x1FFFu));
-                fb_u32_be(&c,0xC45FA000u|((uint32_t)(-(in->b+1)*8)&0x1FFFu));
+                fb_u32_be(&c,0xC25FA000u|fb_sp_bias(in->a));
+                fb_u32_be(&c,0xC45FA000u|fb_sp_bias(in->b));
                 fb_u32_be(&c,0x80A04002u); // subcc %g1, %g2, %g0
                 uint32_t sc=1; if(in->ex==1)sc=9; else if(in->ex==2)sc=3; else if(in->ex==3)sc=2; else if(in->ex==4)sc=10; else if(in->ex==5)sc=11;
                 fb_u32_be(&c,0x86102001u); // mov 1, %g3
                 fb_u32_be(&c,(sc<<25)|(2u<<22)|2u); fb_u32_be(&c,0x01000000u);
                 fb_u32_be(&c,0x86102000u); // mov 0, %g3
-                fb_u32_be(&c,0xC677A000u|((uint32_t)(-(in->d+1)*8)&0x1FFFu));
+                fb_u32_be(&c,0xC677A000u|fb_sp_bias(in->d));
             } else if(in->op==FB_JMP){br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;fb_u32_be(&c,0x10800000u);fb_u32_be(&c,0x01000000u);}
-            else if(in->op==FB_BRZ){fb_u32_be(&c,0xC25FA000u|((uint32_t)(-(in->a+1)*8)&0x1FFFu));fb_u32_be(&c,0x80A06000u);br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;fb_u32_be(&c,0x02800000u);fb_u32_be(&c,0x01000000u);}
+            else if(in->op==FB_BRZ){fb_u32_be(&c,0xC25FA000u|fb_sp_bias(in->a));fb_u32_be(&c,0x80A06000u);br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;fb_u32_be(&c,0x02800000u);fb_u32_be(&c,0x01000000u);}
             else if(in->op==FB_ARG){if(in->d>=0&&in->d<6){args[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
-            else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<6;ai++)fb_u32_be(&c,0xC05FA000u|((uint32_t)(8+ai)<<25)|((uint32_t)(-(args[ai]+1)*8)&0x1FFFu));cl_off[cc]=(int)c.len;cl_fn[cc++]=in->a;fb_u32_be(&c,0x40000000u);fb_u32_be(&c,0x01000000u);fb_u32_be(&c,0xD077A000u|((uint32_t)(-(in->d+1)*8)&0x1FFFu));na=0;}
-            else if(in->op==FB_RET){fb_u32_be(&c,0xF05FA000u|((uint32_t)(-(in->a+1)*8)&0x1FFFu));fb_u32_be(&c,0x81C7E008u);fb_u32_be(&c,0x81E80000u);}
+            else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<6;ai++)fb_u32_be(&c,0xC05FA000u|((uint32_t)(8+ai)<<25)|fb_sp_bias(args[ai]));cl_off[cc]=(int)c.len;cl_fn[cc++]=in->a;fb_u32_be(&c,0x40000000u);fb_u32_be(&c,0x01000000u);fb_u32_be(&c,0xD077A000u|fb_sp_bias(in->d));na=0;}
+            else if(in->op==FB_RET){fb_u32_be(&c,0xF05FA000u|fb_sp_bias(in->a));fb_u32_be(&c,0x81C7E008u);fb_u32_be(&c,0x81E80000u);}
         }
     }
     int mi=fb_find_fn(s,"main"); if(mi<0)mi=0;
@@ -646,18 +691,24 @@ static void sh4_imm(ByteBuf* b, int rn, uint32_t v) {
     ByteBuf_u16_le(b, 0x4018u|((uint32_t)rn<<8));
     ByteBuf_u16_le(b, 0xE100u|(v&255u));       ByteBuf_u16_le(b, 0x611Cu); ByteBuf_u16_le(b, 0x201Bu|((uint32_t)rn<<8));
 }
+static void sh4_pimm(ByteBuf* b, int off, uint32_t v) {
+    fb_patch16_le(b,off,0xE200u|((v>>24)&255u)); fb_patch16_le(b,off+4,0xE100u|((v>>16)&255u));
+    fb_patch16_le(b,off+12,0xE100u|((v>>8)&255u)); fb_patch16_le(b,off+20,0xE100u|(v&255u));
+}
 static bool fb_gen_sh4(FbState* s, const char* out_path) {
     ByteBuf c=ByteBuf_new(16384);
     int cl_main=(int)c.len; sh4_imm(&c,2,0); ByteBuf_u16_le(&c,0x420Bu); ByteBuf_u16_le(&c,0x0009u);
-    ByteBuf_u16_le(&c,0xE301u); ByteBuf_u16_le(&c,0xC310u); // mov #1, r3; trapa #0x10 (exit)
+    ByteBuf_u16_le(&c,0x6403u); ByteBuf_u16_le(&c,0xE301u); ByteBuf_u16_le(&c,0xC310u); ByteBuf_u16_le(&c,0x0009u);
     int lbl_off[512]; memset(lbl_off,0,sizeof(lbl_off));
+    int br_off[1024]; int br_lbl[1024]; int bc=0;
     int cl_off[1024]; int cl_fn[1024]; int cc=0;
     for(int fi=0;fi<s->fcnt;fi++){
         FbFn* fn=&s->fns[fi]; fn->off=(int32_t)c.len;
         int fsz=(fn->nlocals*4+16+3)&~3;
-        ByteBuf_u16_le(&c,0x4F22u); ByteBuf_u16_le(&c,0x2FE6u); // sts.l pr,@-r15; mov.l r14,@-r15
-        sh4_imm(&c,2,(uint32_t)fsz); ByteBuf_u16_le(&c,0x3F28u); ByteBuf_u16_le(&c,0x6EF3u); // sub r2,r15; mov r15,r14
+        ByteBuf_u16_le(&c,0x4F22u); ByteBuf_u16_le(&c,0x2FE6u);
+        sh4_imm(&c,2,(uint32_t)fsz); ByteBuf_u16_le(&c,0x3F28u); ByteBuf_u16_le(&c,0x6EF3u);
         for(int p=0;p<fn->nparams&&p<4;p++){sh4_imm(&c,0,(uint32_t)(p*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x2002u|((uint32_t)(4+p)<<4));}
+        int args[4]; int na=0;
         for(int k=fn->start_ir;k<fn->end_ir;k++){
             FbIns* in=&s->ir[k];
             if(in->op==FB_LBL){if(in->d>=0&&in->d<512)lbl_off[in->d]=(int)c.len;}
@@ -670,18 +721,29 @@ static bool fb_gen_sh4(FbState* s, const char* out_path) {
                 else if(in->op==FB_MUL){ByteBuf_u16_le(&c,0x0347u);ByteBuf_u16_le(&c,0x031Au);}
                 else if(in->op==FB_AND)ByteBuf_u16_le(&c,0x2349u); else if(in->op==FB_OR)ByteBuf_u16_le(&c,0x234Bu);
                 else if(in->op==FB_XOR)ByteBuf_u16_le(&c,0x234Au); else if(in->op==FB_SHL)ByteBuf_u16_le(&c,0x434Du);
-                else if(in->op==FB_SHR)ByteBuf_u16_le(&c,0x434Cu);
+                else if(in->op==FB_SHR){ByteBuf_u16_le(&c,0x644Bu);ByteBuf_u16_le(&c,0x434Cu);}
                 sh4_imm(&c,0,(uint32_t)(in->d*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x2032u);
-            } else if(in->op==FB_RET){
-                sh4_imm(&c,0,(uint32_t)(in->a*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6402u);
-                sh4_imm(&c,2,(uint32_t)fsz);ByteBuf_u16_le(&c,0x3E2Cu);ByteBuf_u16_le(&c,0x6FE3u);
-                ByteBuf_u16_le(&c,0x6EF6u);ByteBuf_u16_le(&c,0x4F26u);ByteBuf_u16_le(&c,0x000Bu);ByteBuf_u16_le(&c,0x0009u);
-            }
+            } else if(in->op==FB_NEG){sh4_imm(&c,0,(uint32_t)(in->a*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6302u);ByteBuf_u16_le(&c,0x633Bu);sh4_imm(&c,0,(uint32_t)(in->d*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x2032u);}
+            else if(in->op==FB_CMP){
+                sh4_imm(&c,0,(uint32_t)(in->a*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6302u);
+                sh4_imm(&c,0,(uint32_t)(in->b*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6402u);
+                if(in->ex==0||in->ex==1){ByteBuf_u16_le(&c,0x3340u);ByteBuf_u16_le(&c,0x0329u);if(in->ex==1){ByteBuf_u16_le(&c,0xE401u);ByteBuf_u16_le(&c,0x3438u);ByteBuf_u16_le(&c,0x6343u);}}
+                else if(in->ex==2){ByteBuf_u16_le(&c,0x3437u);ByteBuf_u16_le(&c,0x0329u);}
+                else if(in->ex==3){ByteBuf_u16_le(&c,0x3433u);ByteBuf_u16_le(&c,0x0329u);}
+                else if(in->ex==4){ByteBuf_u16_le(&c,0x3347u);ByteBuf_u16_le(&c,0x0329u);}
+                else{ByteBuf_u16_le(&c,0x3343u);ByteBuf_u16_le(&c,0x0329u);}
+                sh4_imm(&c,0,(uint32_t)(in->d*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x2032u);
+            } else if(in->op==FB_JMP){br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;sh4_imm(&c,2,0);ByteBuf_u16_le(&c,0x422Bu);ByteBuf_u16_le(&c,0x0009u);}
+            else if(in->op==FB_BRZ){sh4_imm(&c,0,(uint32_t)(in->a*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6302u);ByteBuf_u16_le(&c,0x2338u);ByteBuf_u16_le(&c,0x8B0Eu);br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;sh4_imm(&c,2,0);ByteBuf_u16_le(&c,0x422Bu);ByteBuf_u16_le(&c,0x0009u);}
+            else if(in->op==FB_ARG){if(in->d>=0&&in->d<4){args[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
+            else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<4;ai++){sh4_imm(&c,0,(uint32_t)(args[ai]*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6002u|((uint32_t)(4+ai)<<8));}cl_off[cc]=(int)c.len;cl_fn[cc++]=in->a;sh4_imm(&c,2,0);ByteBuf_u16_le(&c,0x420Bu);ByteBuf_u16_le(&c,0x0009u);sh4_imm(&c,0,(uint32_t)(in->d*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x2002u);na=0;}
+            else if(in->op==FB_RET){sh4_imm(&c,0,(uint32_t)(in->a*4));ByteBuf_u16_le(&c,0x30ECu);ByteBuf_u16_le(&c,0x6002u);sh4_imm(&c,2,(uint32_t)fsz);ByteBuf_u16_le(&c,0x3E2Cu);ByteBuf_u16_le(&c,0x6FE3u);ByteBuf_u16_le(&c,0x6EF6u);ByteBuf_u16_le(&c,0x4F26u);ByteBuf_u16_le(&c,0x000Bu);ByteBuf_u16_le(&c,0x0009u);}
         }
     }
     int mi=fb_find_fn(s,"main"); if(mi<0)mi=0;
-    uint32_t maddr=0x00400080u+(uint32_t)s->fns[mi].off;
-    (void)cl_off; (void)cl_fn; (void)cc; (void)cl_main; (void)maddr;
+    sh4_pimm(&c,cl_main,0x00400080u+(uint32_t)s->fns[mi].off);
+    for(int i=0;i<cc;i++) sh4_pimm(&c,cl_off[i],0x00400080u+(uint32_t)s->fns[cl_fn[i]].off);
+    for(int i=0;i<bc;i++) sh4_pimm(&c,br_off[i],0x00400080u+(uint32_t)lbl_off[br_lbl[i]]);
     for(int64_t i=0;i<s->ro.len;i++) ByteBuf_u8(&c,s->ro.data[i]);
     bool ok=fb_wrap_elf32(&c,42,0,0x00400000,out_path); free(c.data); return ok;
 }
@@ -839,6 +901,12 @@ static bool fb_gen_x86_16(FbState* s, int is_bios, const char* out_path) {
                 else if(in->op==FB_SHL){ByteBuf_u8(&c,0xD3);ByteBuf_u8(&c,0xE0);}
                 else if(in->op==FB_SHR){ByteBuf_u8(&c,0xD3);ByteBuf_u8(&c,0xF8);}
                 ByteBuf_u8(&c,0x89);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,od);
+            } else if(in->op==FB_NEG){ByteBuf_u8(&c,0x8B);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,oa);ByteBuf_u8(&c,0xF7);ByteBuf_u8(&c,0xD8);ByteBuf_u8(&c,0x89);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,od);}
+            else if(in->op==FB_NOT){ByteBuf_u8(&c,0x8B);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,oa);ByteBuf_u8(&c,0x85);ByteBuf_u8(&c,0xC0);ByteBuf_u8(&c,0xB8);ByteBuf_u16_le(&c,0);ByteBuf_u8(&c,0x75);ByteBuf_u8(&c,0x01);ByteBuf_u8(&c,0x40);ByteBuf_u8(&c,0x89);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,od);}
+            else if(in->op==FB_CMP){
+                ByteBuf_u8(&c,0x8B);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,oa);ByteBuf_u8(&c,0x3B);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,ob);
+                uint8_t jcc=0x74; if(in->ex==1)jcc=0x75; else if(in->ex==2)jcc=0x7C; else if(in->ex==3)jcc=0x7E; else if(in->ex==4)jcc=0x7F; else if(in->ex==5)jcc=0x7D;
+                ByteBuf_u8(&c,0xB8);ByteBuf_u16_le(&c,1);ByteBuf_u8(&c,jcc);ByteBuf_u8(&c,0x02);ByteBuf_u8(&c,0x31);ByteBuf_u8(&c,0xC0);ByteBuf_u8(&c,0x89);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,od);
             } else if(in->op==FB_JMP){ByteBuf_u8(&c,0xE9);br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;ByteBuf_u16_le(&c,0);}
             else if(in->op==FB_BRZ){ByteBuf_u8(&c,0x8B);ByteBuf_u8(&c,0x46);ByteBuf_u8(&c,oa);ByteBuf_u8(&c,0x85);ByteBuf_u8(&c,0xC0);ByteBuf_u8(&c,0x75);ByteBuf_u8(&c,0x03);ByteBuf_u8(&c,0xE9);br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;ByteBuf_u16_le(&c,0);}
             else if(in->op==FB_ARG){if(in->d>=0&&in->d<4){args[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
@@ -1028,12 +1096,81 @@ static bool fb_gen_mipsel(FbState* s, const char* out_path) {
     bool ok=fb_wrap_elf32(&c,8,0x70001001,0x00400000,out_path); free(c.data); return ok;
 }
 
+static bool fb_gen_riscv(FbState* s, int is_64, const char* out_path) {
+    ByteBuf c=ByteBuf_new(16384); int w=is_64?8:4; int f3m=is_64?3:2;
+    rv_imm32(&c,10,0); rv_imm32(&c,11,0x100000); rv_imm32(&c,12,3); rv_imm32(&c,13,0x22); rv_imm32(&c,14,-1); rv_imm32(&c,15,0); rv_imm32(&c,17,222); rv_ecall(&c);
+    rv_mv(&c,26,10); int cl_main=(int)rv_jal(&c,1,0); rv_imm32(&c,17,93); rv_ecall(&c);
+    int lbl_off[512]; memset(lbl_off,0,sizeof(lbl_off));
+    int br_off[1024]; int br_lbl[1024]; int bc=0; int cl_off[1024]; int cl_fn[1024]; int cc=0;
+    for(int fi=0;fi<s->fcnt;fi++){
+        FbFn* fn=&s->fns[fi]; fn->off=(int32_t)c.len; int fsz=(fn->nlocals*w+32+15)&~15;
+        rv_addi(&c,2,2,-fsz); rv_s(&c,fsz-w,1,2,f3m); rv_s(&c,fsz-2*w,8,2,f3m); rv_addi(&c,8,2,0);
+        for(int p=0;p<fn->nparams&&p<6;p++) rv_s(&c,p*w,10+p,8,f3m);
+        int args[8]; int na=0;
+        for(int k=fn->start_ir;k<fn->end_ir;k++){
+            FbIns* in=&s->ir[k];
+            if(in->op==FB_LBL){if(in->d>=0&&in->d<512)lbl_off[in->d]=(int)c.len;}
+            else if(in->op==FB_IMM){rv_imm32(&c,5,(int64_t)in->a);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op==FB_MOV){rv_i(&c,in->a*w,8,f3m,5,3);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op>=FB_ADD&&in->op<=FB_XOR){
+                rv_i(&c,in->a*w,8,f3m,5,3); rv_i(&c,in->b*w,8,f3m,6,3);
+                if(in->op==FB_ADD)rv_add(&c,5,5,6); else if(in->op==FB_SUB)rv_sub(&c,5,5,6);
+                else if(in->op==FB_MUL)rv_mul(&c,5,5,6); else if(in->op==FB_DIV)rv_div(&c,5,5,6);
+                else if(in->op==FB_MOD)rv_rem(&c,5,5,6); else if(in->op==FB_SHL)rv_sll(&c,5,5,6);
+                else if(in->op==FB_SHR)rv_sra(&c,5,5,6); else if(in->op==FB_AND)rv_and(&c,5,5,6);
+                else if(in->op==FB_OR)rv_or(&c,5,5,6); else rv_xor(&c,5,5,6);
+                rv_s(&c,in->d*w,5,8,f3m);
+            } else if(in->op==FB_NEG){rv_i(&c,in->a*w,8,f3m,5,3);rv_sub(&c,5,0,5);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op==FB_NOT){rv_i(&c,in->a*w,8,f3m,5,3);rv_i(&c,1,5,3,5,19);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op==FB_CMP){
+                rv_i(&c,in->a*w,8,f3m,5,3); rv_i(&c,in->b*w,8,f3m,6,3);
+                if(in->ex==2)rv_r(&c,0,6,5,2,5,51); else if(in->ex==4)rv_r(&c,0,5,6,2,5,51);
+                else if(in->ex==3){rv_r(&c,0,5,6,2,5,51);rv_i(&c,1,5,4,5,19);}
+                else if(in->ex==5){rv_r(&c,0,6,5,2,5,51);rv_i(&c,1,5,4,5,19);}
+                else{rv_sub(&c,5,5,6);rv_i(&c,1,5,3,5,19);if(in->ex==1)rv_i(&c,1,5,4,5,19);}
+                rv_s(&c,in->d*w,5,8,f3m);
+            } else if(in->op==FB_LDW){rv_i(&c,in->a*w,8,f3m,5,3);rv_i(&c,in->b*w,8,f3m,6,3);rv_slli(&c,6,6,is_64?3:2);rv_add(&c,5,5,6);rv_i(&c,0,5,f3m,5,3);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op==FB_STW){rv_i(&c,in->a*w,8,f3m,5,3);rv_i(&c,in->b*w,8,f3m,6,3);rv_slli(&c,6,6,is_64?3:2);rv_add(&c,5,5,6);rv_i(&c,in->d*w,8,f3m,6,3);rv_s(&c,0,6,5,f3m);}
+            else if(in->op==FB_LDB){rv_i(&c,in->a*w,8,f3m,5,3);rv_i(&c,in->b*w,8,f3m,6,3);rv_add(&c,5,5,6);rv_i(&c,0,5,4,5,3);rv_s(&c,in->d*w,5,8,f3m);}
+            else if(in->op==FB_STB){rv_i(&c,in->a*w,8,f3m,5,3);rv_i(&c,in->b*w,8,f3m,6,3);rv_add(&c,5,5,6);rv_i(&c,in->d*w,8,f3m,6,3);rv_s(&c,0,6,5,0);}
+            else if(in->op==FB_ALLOC){rv_i(&c,in->a*w,8,f3m,5,3);rv_addi(&c,5,5,7);rv_andi(&c,5,5,-8);rv_s(&c,in->d*w,26,8,f3m);rv_add(&c,26,26,5);}
+            else if(in->op==FB_SAYI){
+                rv_i(&c,in->a*w,8,f3m,5,3); rv_addi(&c,2,2,-32); rv_addi(&c,6,2,31); rv_addi(&c,7,0,10); rv_s(&c,0,7,6,0);
+                rv_addi(&c,28,0,0); int sn=(int)rv_bcc(&c,5,5,0,0); rv_addi(&c,28,0,1); rv_sub(&c,5,0,5);
+                ByteBuf_patch_u32_le(&c,sn,rv_b_enc(5,5,0,(int)c.len-sn)); rv_addi(&c,29,0,10);
+                int lt=(int)c.len; rv_addi(&c,6,6,-1); rv_div(&c,30,5,29); rv_rem(&c,31,5,29);
+                rv_addi(&c,31,31,48); rv_s(&c,0,31,6,0); rv_mv(&c,5,30); rv_bcc(&c,1,5,0,lt-(int)c.len);
+                int sm=(int)rv_bcc(&c,0,28,0,0); rv_addi(&c,6,6,-1); rv_addi(&c,7,0,45); rv_s(&c,0,7,6,0);
+                ByteBuf_patch_u32_le(&c,sm,rv_b_enc(0,28,0,(int)c.len-sm));
+                rv_addi(&c,12,2,32); rv_sub(&c,12,12,6); rv_mv(&c,11,6); rv_addi(&c,10,0,1); rv_imm32(&c,17,64); rv_ecall(&c); rv_addi(&c,2,2,32);
+            } else if(in->op==FB_JMP){br_off[bc]=(int)rv_jal(&c,0,0);br_lbl[bc++]=in->d;}
+            else if(in->op==FB_BRZ){rv_i(&c,in->a*w,8,f3m,5,3);br_off[bc]=(int)rv_bcc(&c,0,5,0,0);br_lbl[bc++]=in->d;}
+            else if(in->op==FB_ARG){if(in->d>=0&&in->d<6){args[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
+            else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<6;ai++)rv_i(&c,args[ai]*w,8,f3m,10+ai,3);cl_off[cc]=(int)rv_jal(&c,1,0);cl_fn[cc++]=in->a;rv_s(&c,in->d*w,10,8,f3m);na=0;}
+            else if(in->op==FB_RET){rv_i(&c,in->a*w,8,f3m,10,3);rv_i(&c,fsz-w,2,f3m,1,3);rv_i(&c,fsz-2*w,2,f3m,8,3);rv_addi(&c,2,2,fsz);rv_ret(&c);}
+        }
+    }
+    int mi=fb_find_fn(s,"main"); if(mi<0)mi=0;
+    ByteBuf_patch_u32_le(&c,cl_main,rv_j_enc(1,s->fns[mi].off-cl_main));
+    for(int i=0;i<cc;i++) ByteBuf_patch_u32_le(&c,cl_off[i],rv_j_enc(1,s->fns[cl_fn[i]].off-cl_off[i]));
+    for(int i=0;i<bc;i++){
+        int po=br_off[i]; uint32_t orig=(uint32_t)ByteBuf_get_u32_le(&c,po);
+        if((orig&127u)==111u) ByteBuf_patch_u32_le(&c,po,rv_j_enc(0,lbl_off[br_lbl[i]]-po));
+        else ByteBuf_patch_u32_le(&c,po,rv_b_enc(0,5,0,lbl_off[br_lbl[i]]-po));
+    }
+    for(int64_t i=0;i<s->ro.len;i++) ByteBuf_u8(&c,s->ro.data[i]);
+    bool ok=is_64?fb_wrap_elf64(&c,243,1,0,"",0,0x10000,out_path):fb_wrap_elf32(&c,243,0,0x10000,out_path);
+    free(c.data); return ok;
+}
+
 // Unified full-coverage dispatcher (ZERO exit stubs!)
 fn fb_compile_full(src_path: char*, out_path: char*, os_name: char*, arch: char*) -> int {
     FbState st;
     if (!fb_build_ir(src_path, &st)) return 2;
     int rc = 2;
-    if (strcmp(os_name,"wasi")==0 || strcmp(arch,"wasm32")==0)      { rc = fb_gen_wasm(&st, out_path, 0) ? 0 : 1; }
+    if (strcmp(arch,"riscv64")==0 || strcmp(arch,"rv64")==0)         { rc = fb_gen_riscv(&st, 1, out_path) ? 0 : 1; }
+    else if (strcmp(arch,"riscv32")==0 || strcmp(arch,"rv32")==0)    { rc = fb_gen_riscv(&st, 0, out_path) ? 0 : 1; }
+    else if (strcmp(os_name,"wasi")==0 || strcmp(arch,"wasm32")==0) { rc = fb_gen_wasm(&st, out_path, 0) ? 0 : 1; }
     else if (strcmp(arch,"wasm64")==0)                               { rc = fb_gen_wasm(&st, out_path, 1) ? 0 : 1; }
     else if (strcmp(arch,"loongarch64")==0||strcmp(arch,"la64")==0)  { rc = fb_gen_la64(&st, out_path) ? 0 : 1; }
     else if (strcmp(arch,"mipsel")==0||strcmp(arch,"mips32")==0||strcmp(arch,"mips")==0) { rc = fb_gen_mipsel(&st, out_path) ? 0 : 1; }

@@ -1,0 +1,178 @@
+// WebSod HTTPS / TLS 1.3 / SSL Library (dynamic OpenSSL 3 dlopen, zero mandatory link dep)
+import sdp_crypto;
+import secureweb;
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>
+#include <sys/time.h>
+
+typedef void* (*WtlsM)(void);
+typedef void* (*WtlsCN)(void*);
+typedef void  (*WtlsF)(void*);
+typedef long  (*WtlsCtl)(void*, int, long, void*);
+typedef void  (*WtlsVer)(void*, int, void*);
+typedef int   (*WtlsIP)(void*);
+typedef int   (*WtlsIPP)(void*, void*);
+typedef int   (*WtlsIPI)(void*, int);
+typedef int   (*WtlsIPS)(void*, const char*);
+typedef int   (*WtlsIO)(void*, void*, int);
+typedef int   (*WtlsIOW)(void*, const void*, int);
+typedef const char* (*WtlsCS)(void*);
+typedef int   (*WtlsI2d)(void*, unsigned char**);
+typedef int   (*WtlsIPL)(void*, long);
+typedef void* (*WtlsPP)(void*);
+typedef void* (*WtlsGT)(void*, long);
+typedef int   (*WtlsSgn)(void*, void*, void*);
+typedef void* (*WtlsKG)(void*, const char*, const char*, ...);
+typedef void  (*WtlsCF)(void*, const char*, int);
+
+struct WtlsApi {
+    loaded: bool, meth_c: WtlsM, meth_s: WtlsM, ctx_new: WtlsCN, ctx_free: WtlsF, ctx_ctl: WtlsCtl,
+    ctx_ver: WtlsVer, ctx_def: WtlsIP, ctx_crt: WtlsIPP, ctx_key: WtlsIPP, ssl_new: WtlsCN, ssl_free: WtlsF,
+    ssl_fd: WtlsIPI, ssl_ctl: WtlsCtl, ssl_host: WtlsIPS, ssl_con: WtlsIP, ssl_acc: WtlsIP,
+    ssl_rd: WtlsIO, ssl_wr: WtlsIOW, ssl_sh: WtlsIP, ssl_ver: WtlsCS, ssl_pcert: WtlsPP,
+    i2d: WtlsI2d, x_free: WtlsF, x_new: WtlsM, x_ver: WtlsIPL, a_int: WtlsIPL, x_ser: WtlsPP,
+    x_gt: WtlsGT, x_nb: WtlsPP, x_na: WtlsPP, x_pk: WtlsIPP, x_sgn: WtlsSgn, sha: WtlsM,
+    kg: WtlsKG, pk_free: WtlsF, c_free: WtlsCF,
+}
+static WtlsApi g_wtls;
+
+fn wtls_init(void) -> bool {
+    if (g_wtls.loaded) return true;
+    void* hc = dlopen("libcrypto.so.3", RTLD_GLOBAL|RTLD_LAZY); if (!hc) hc = dlopen("libcrypto.so", RTLD_GLOBAL|RTLD_LAZY);
+    void* hs = dlopen("libssl.so.3", RTLD_LAZY); if (!hs) hs = dlopen("libssl.so", RTLD_LAZY);
+    if (!hc || !hs) return false;
+    g_wtls.meth_c=(WtlsM)dlsym(hs,"TLS_client_method"); g_wtls.meth_s=(WtlsM)dlsym(hs,"TLS_server_method");
+    g_wtls.ctx_new=(WtlsCN)dlsym(hs,"SSL_CTX_new"); g_wtls.ctx_free=(WtlsF)dlsym(hs,"SSL_CTX_free");
+    g_wtls.ctx_ctl=(WtlsCtl)dlsym(hs,"SSL_CTX_ctrl"); g_wtls.ctx_ver=(WtlsVer)dlsym(hs,"SSL_CTX_set_verify");
+    g_wtls.ctx_def=(WtlsIP)dlsym(hs,"SSL_CTX_set_default_verify_paths");
+    g_wtls.ctx_crt=(WtlsIPP)dlsym(hs,"SSL_CTX_use_certificate"); g_wtls.ctx_key=(WtlsIPP)dlsym(hs,"SSL_CTX_use_PrivateKey");
+    g_wtls.ssl_new=(WtlsCN)dlsym(hs,"SSL_new"); g_wtls.ssl_free=(WtlsF)dlsym(hs,"SSL_free");
+    g_wtls.ssl_fd=(WtlsIPI)dlsym(hs,"SSL_set_fd"); g_wtls.ssl_ctl=(WtlsCtl)dlsym(hs,"SSL_ctrl");
+    g_wtls.ssl_host=(WtlsIPS)dlsym(hs,"SSL_set1_host"); g_wtls.ssl_con=(WtlsIP)dlsym(hs,"SSL_connect");
+    g_wtls.ssl_acc=(WtlsIP)dlsym(hs,"SSL_accept"); g_wtls.ssl_rd=(WtlsIO)dlsym(hs,"SSL_read");
+    g_wtls.ssl_wr=(WtlsIOW)dlsym(hs,"SSL_write"); g_wtls.ssl_sh=(WtlsIP)dlsym(hs,"SSL_shutdown");
+    g_wtls.ssl_ver=(WtlsCS)dlsym(hs,"SSL_get_version");
+    g_wtls.ssl_pcert=(WtlsPP)dlsym(hs,"SSL_get1_peer_certificate");
+    if (!g_wtls.ssl_pcert) g_wtls.ssl_pcert=(WtlsPP)dlsym(hs,"SSL_get_peer_certificate");
+    g_wtls.i2d=(WtlsI2d)dlsym(hc,"i2d_X509"); g_wtls.x_free=(WtlsF)dlsym(hc,"X509_free");
+    g_wtls.x_new=(WtlsM)dlsym(hc,"X509_new"); g_wtls.x_ver=(WtlsIPL)dlsym(hc,"X509_set_version");
+    g_wtls.a_int=(WtlsIPL)dlsym(hc,"ASN1_INTEGER_set"); g_wtls.x_ser=(WtlsPP)dlsym(hc,"X509_get_serialNumber");
+    g_wtls.x_gt=(WtlsGT)dlsym(hc,"X509_gmtime_adj"); g_wtls.x_nb=(WtlsPP)dlsym(hc,"X509_getm_notBefore");
+    g_wtls.x_na=(WtlsPP)dlsym(hc,"X509_getm_notAfter"); g_wtls.x_pk=(WtlsIPP)dlsym(hc,"X509_set_pubkey");
+    g_wtls.x_sgn=(WtlsSgn)dlsym(hc,"X509_sign"); g_wtls.sha=(WtlsM)dlsym(hc,"EVP_sha256");
+    g_wtls.kg=(WtlsKG)dlsym(hc,"EVP_PKEY_Q_keygen"); g_wtls.pk_free=(WtlsF)dlsym(hc,"EVP_PKEY_free");
+    g_wtls.c_free=(WtlsCF)dlsym(hc,"CRYPTO_free");
+    g_wtls.loaded = (g_wtls.meth_c && g_wtls.ctx_new && g_wtls.ssl_con && g_wtls.i2d);
+    return g_wtls.loaded;
+}
+
+static bool wtls_pin_ok(void* ssl, const uint8_t* pin32) {
+    void* cert = (*g_wtls.ssl_pcert)(ssl); if (!cert) return false;
+    unsigned char* der = 0; int dl = (*g_wtls.i2d)(cert, &der); (*g_wtls.x_free)(cert);
+    if (dl <= 0 || !der) return false;
+    uint8_t dig[32]; sdp_sha256(der, (size_t)dl, dig); (*g_wtls.c_free)(der, __FILE__, __LINE__);
+    bool ok = sdp_ct_eq(dig, pin32, 32); sdp_memzero(dig, 32); return ok;
+}
+
+fn wtls_https_get(host: char*, port: int, path: char*, strict13: bool, pin32: uint8_t*, out: ByteBuf*, ver_out: char*, vn: size_t) -> int {
+    if (!wtls_init()) return -1;
+    if (!host || !path || port < 1 || port > 65535 || strpbrk(host,"\r\n ") || strpbrk(path,"\r\n ")) return -2;
+    void* ctx = (*g_wtls.ctx_new)((*g_wtls.meth_c)()); if (!ctx) return -3;
+    (*g_wtls.ctx_ctl)(ctx, 123, strict13 ? 0x0304L : 0x0303L, 0);
+    if (strict13) (*g_wtls.ctx_ctl)(ctx, 124, 0x0304L, 0);
+    if (!pin32) { (*g_wtls.ctx_def)(ctx); (*g_wtls.ctx_ver)(ctx, 1, 0); }
+    char ps[16]; snprintf(ps, 16, "%d", port);
+    struct addrinfo h; memset(&h,0,sizeof(h)); h.ai_family=AF_UNSPEC; h.ai_socktype=SOCK_STREAM;
+    struct addrinfo* res = 0; if (getaddrinfo(host,ps,&h,&res)!=0 || !res) { (*g_wtls.ctx_free)(ctx); return -4; }
+    int fd = -1;
+    for (struct addrinfo* p = res; p; p = p->ai_next) {
+        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol); if (fd < 0) continue;
+        struct timeval tv; tv.tv_sec=10; tv.tv_usec=0; setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv)); setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res); if (fd < 0) { (*g_wtls.ctx_free)(ctx); return -4; }
+    void* ssl = (*g_wtls.ssl_new)(ctx); if (!ssl) { close(fd); (*g_wtls.ctx_free)(ctx); return -5; }
+    (*g_wtls.ssl_fd)(ssl, fd); (*g_wtls.ssl_ctl)(ssl, 55, 0, (void*)host);
+    if (!pin32 && g_wtls.ssl_host) (*g_wtls.ssl_host)(ssl, host);
+    if ((*g_wtls.ssl_con)(ssl) != 1 || (pin32 && !wtls_pin_ok(ssl, pin32))) {
+        (*g_wtls.ssl_sh)(ssl); (*g_wtls.ssl_free)(ssl); close(fd); (*g_wtls.ctx_free)(ctx); return -6;
+    }
+    if (ver_out && vn > 0) snprintf(ver_out, vn, "%s", (*g_wtls.ssl_ver)(ssl) ? (*g_wtls.ssl_ver)(ssl) : "");
+    char req[2048]; int rn = snprintf(req, 2048, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: WebSod-TLS/1.3\r\n\r\n", path, host);
+    if (rn > 0 && rn < 2048 && (*g_wtls.ssl_wr)(ssl, req, rn) == rn) {
+        char buf[4096]; int n;
+        while ((n = (*g_wtls.ssl_rd)(ssl, buf, 4096)) > 0 && out->len < 4194304)
+            for (int i = 0; i < n; i++) ByteBuf_u8(out, (unsigned char)buf[i]);
+    }
+    (*g_wtls.ssl_sh)(ssl); (*g_wtls.ssl_free)(ssl); close(fd); (*g_wtls.ctx_free)(ctx); return 0;
+}
+
+struct WtlsArg { sfd: int, cert: void*, pkey: void*, ok: bool, }
+static void* wtls_srv_th(void* ap) {
+    WtlsArg* a = (WtlsArg*)ap;
+    void* ctx = (*g_wtls.ctx_new)((*g_wtls.meth_s)()); if (!ctx) return 0;
+    (*g_wtls.ctx_ctl)(ctx, 123, 0x0304L, 0); (*g_wtls.ctx_ctl)(ctx, 124, 0x0304L, 0);
+    if ((*g_wtls.ctx_crt)(ctx, a->cert)==1 && (*g_wtls.ctx_key)(ctx, a->pkey)==1) {
+        int cfd = accept(a->sfd, 0, 0);
+        if (cfd >= 0) {
+            void* ssl = (*g_wtls.ssl_new)(ctx);
+            if (ssl) {
+                (*g_wtls.ssl_fd)(ssl, cfd);
+                if ((*g_wtls.ssl_acc)(ssl) == 1) {
+                    char buf[256]; if ((*g_wtls.ssl_rd)(ssl, buf, 255) > 0) {
+                        const char* rsp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nTLS1.3-OK!";
+                        (*g_wtls.ssl_wr)(ssl, rsp, (int)strlen(rsp)); a->ok = true;
+                    }
+                    (*g_wtls.ssl_sh)(ssl);
+                }
+                (*g_wtls.ssl_free)(ssl);
+            }
+            close(cfd);
+        }
+    }
+    (*g_wtls.ctx_free)(ctx); return 0;
+}
+
+fn wtls_selftest(void) -> int {
+    if (!wtls_init()) { printf("[websod-tls] skipped (libssl.so.3 not found)\n"); return 0; }
+    void* pk = (*g_wtls.kg)(0, 0, "EC", "P-256"); void* ct = (*g_wtls.x_new)();
+    if (!pk || !ct) return 1;
+    (*g_wtls.x_ver)(ct, 2); (*g_wtls.a_int)((*g_wtls.x_ser)(ct), 1);
+    (*g_wtls.x_gt)((*g_wtls.x_nb)(ct), -60); (*g_wtls.x_gt)((*g_wtls.x_na)(ct), 3600);
+    (*g_wtls.x_pk)(ct, pk); (*g_wtls.x_sgn)(ct, pk, (*g_wtls.sha)());
+    unsigned char* der = 0; int dl = (*g_wtls.i2d)(ct, &der);
+    uint8_t pin[32]; sdp_sha256(der, (size_t)dl, pin); (*g_wtls.c_free)(der, __FILE__, __LINE__);
+    int sfd = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in ad; memset(&ad,0,sizeof(ad));
+    ad.sin_family=AF_INET; ad.sin_addr.s_addr=htonl(INADDR_LOOPBACK); ad.sin_port=0;
+    if (bind(sfd,(struct sockaddr*)&ad,sizeof(ad))!=0 || listen(sfd,4)!=0) { close(sfd); return 1; }
+    socklen_t al=sizeof(ad); getsockname(sfd,(struct sockaddr*)&ad,&al);
+    WtlsArg a = { sfd, ct, pk, false }; pthread_t th; pthread_create(&th, 0, wtls_srv_th, &a);
+    ByteBuf out = ByteBuf_new(128); char ver[32] = "";
+    int rc = wtls_https_get("127.0.0.1", (int)ntohs(ad.sin_port), "/", true, pin, &out, ver, 32);
+    pthread_join(th, 0); close(sfd); (*g_wtls.x_free)(ct); (*g_wtls.pk_free)(pk); ByteBuf_u8(&out, 0);
+    bool ok = (rc==0 && a.ok && strcmp(ver,"TLSv1.3")==0 && strstr((char*)out.data,"TLS1.3-OK!")!=0);
+    free(out.data); if (!ok) { fprintf(stderr, "[websod-tls] FAIL rc=%d ver=%s\n", rc, ver); return 1; }
+    printf("[websod-tls] selftest OK (OpenSSL 3 %s loopback + SHA-256 cert pin)\n", ver); return 0;
+}
+
+fn wtls_cli(argc: int, argv: char**) -> int {
+    if (argc < 2 || strcmp(argv[1], "selftest") == 0) return wtls_selftest();
+    if (strcmp(argv[1], "get") == 0 && argc >= 3) {
+        if (strncmp(argv[2], "swp://", 6) == 0 && argc >= 4) {
+            char hp[192]; strncpy(hp, argv[2]+6, 191); hp[191]=0; char* sl=strchr(hp,'/');
+            char pt[256]="/"; if(sl){strncpy(pt,sl,255);pt[255]=0;*sl=0;} return swp_fetch(hp, argv[3], pt);
+        }
+        if (strncmp(argv[2], "https://", 8) == 0) {
+            char hp[192]; strncpy(hp, argv[2]+8, 191); hp[191]=0; char* sl=strchr(hp,'/');
+            char pt[512]="/"; if(sl){strncpy(pt,sl,511);pt[511]=0;*sl=0;}
+            int port=443; char* cl=strrchr(hp,':'); if(cl&&!strchr(hp,']')){port=atoi(cl+1);*cl=0;}
+            ByteBuf out=ByteBuf_new(4096); char v[32]="";
+            int rc=wtls_https_get(hp,port,pt,false,0,&out,v,32); if(rc==0)fwrite(out.data,1,(size_t)out.len,stdout);
+            free(out.data); return rc==0?0:1;
+        }
+    }
+    printf("usage: sodiumplus tls <selftest | get https://host/path | get swp://ip:port/path key>\n"); return 0;
+}

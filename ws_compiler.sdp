@@ -427,16 +427,18 @@ fn wsc_compile_and_render(in_ws: char*, out_img: char*, out_wsod: char*, fw_in: 
         uint8_t key[64]; uint8_t nonce[12];
         if (rng_bytes(key, 64) && rng_bytes(nonce, 12)) {
             wsod_pack(out_wsod, suite, WSOD_CAP_CANVAS, &ast, key, nonce);
-            printf("[ws] compiled %s -> %s (%s, %d nodes)\n", in_ws, out_wsod, wsod_suite_name(suite), ncnt);
+            printf("[ws] compiled %s -> %s (%s, %d nodes)\nkey: ", in_ws, out_wsod, wsod_suite_name(suite), ncnt);
+            int kb = (suite == WSOD_CIPHER_AES128_LEGACY) ? 16 : ((suite == WSOD_CIPHER_AES256_DEFAULT) ? 32 : 64);
+            for (int ki = 0; ki < kb; ki++) printf("%02x", key[ki]); printf("\n");
         }
     }
     free(ast.data); free(nodes);
 
     if (out_img && out_img[0]) {
-        if (strstr(out_img, ".png") && system("test -x ./websod_hq") == 0) {
-            char cmd[512];
-            snprintf(cmd, sizeof(cmd), "./websod_hq \"%s\" \"%s\"", wdl_p, out_img);
-            return system(cmd);
+        if (strstr(out_img, ".png") && access("./websod_hq", X_OK) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) { char* av[4] = { "./websod_hq", wdl_p, out_img, 0 }; execvp(av[0], av); _exit(127); }
+            int st = 0; if (pid > 0) waitpid(pid, &st, 0); return (pid > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 1;
         }
         printf("rendered display list -> %s\n", wdl_p);
     }

@@ -12,6 +12,8 @@ import sdp_cross;
 #include <signal.h>
 
 struct PbRow {
+    matmul_ms: double,
+    qsort_ms: double,
     name: char[32],
     ok: bool,
     cmp_ms: double,
@@ -66,27 +68,17 @@ static int64_t pb_file_size(const char* path) {
 // Non-hanging exec with 10s safety cap so massive 50B loops never stall terminal
 static double pb_exec_lim(char* a0, char* a1, char* a2, char* a3, char* a4, int max_ms, int* out_rc) {
     int64_t t0 = pb_now_ns();
-    pid_t pid = fork();
+    pid_t pid = vfork();
     if (pid == 0) {
         int dn = open("/dev/null", O_WRONLY);
         if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
         char* av[6]; av[0]=a0; av[1]=a1; av[2]=a2; av[3]=a3; av[4]=a4; av[5]=0;
+        if (max_ms > 0) alarm((unsigned int)((max_ms + 999) / 1000));
         execvp(a0, av);
         _exit(127);
     }
-    int st = 0;
-    while (1) {
-        pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w == pid) break;
-        int64_t el_ms = (pb_now_ns() - t0) / 1000000LL;
-        if (max_ms > 0 && el_ms >= max_ms) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &st, 0);
-            if (out_rc) *out_rc = 124;
-            return -1.0;
-        }
-        usleep(500);
-    }
+    int st = 0; waitpid(pid, &st, 0);
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) { if (out_rc) *out_rc = 124; return -1.0; }
     int64_t t1 = pb_now_ns();
     if (out_rc) *out_rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
     return (double)(t1 - t0) / 1000000.0;
@@ -124,6 +116,25 @@ static void pb_write_sources(const char* d) {
     snprintf(p, 256, "%s/w_hash.sdp", d); f = fopen(p, "w");
     fputs("fn main() -> int \173\n  let mut h = 2166136261; let mut i = 0;\n  while i < 50000000 \173 h = (h ^ (i & 255)) * 16777619; i = i + 1; \175\n  say h; return 0;\n\175\n", f); fclose(f);
 
+    snprintf(p, 256, "%s/w_matmul.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let n=256; let a=arena_alloc(2097152); let b=arena_alloc(2097152); let c=arena_alloc(2097152); let mut i=0;\n", f);
+    fputs("  while i<65536 \173 mem_put64(a,i,(i*17+3)&255); mem_put64(b,i,(i*31+7)&255); i=i+1; \175\n", f);
+    fputs("  let mut r=0; while r<n \173 let mut col=0; while col<n \173 let mut sum=0; let mut k=0;\n", f);
+    fputs("  while k<n \173 sum=sum+(a[(r*n)+k]*b[(k*n)+col]); k=k+1; \175\n", f);
+    fputs("  c[(r*n)+col]=sum; col=col+1; \175 r=r+1; \175 say c[32896]; return 0;\n\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_qsort.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let n=200000; let a=arena_alloc(1600000); let st=arena_alloc(16384); let mut x=1234567; let mut i=0;\n", f);
+    fputs("  while i<n \173 x=(x*1664525+1013904223)&0xFFFFFF; mem_put64(a,i,x); i=i+1; \175\n", f);
+    fputs("  let mut sp=0; mem_put64(st,sp,0); sp=sp+1; mem_put64(st,sp,n-1); sp=sp+1;\n", f);
+    fputs("  while sp>0 \173 sp=sp-1; let hi=mem_get64(st,sp); sp=sp-1; let lo=mem_get64(st,sp);\n", f);
+    fputs("    if lo<hi \173 let piv=mem_get64(a,(lo+hi)>>1); let mut l=lo; let mut r=hi;\n", f);
+    fputs("      while l<=r \173 while mem_get64(a,l)<piv \173 l=l+1; \175 while mem_get64(a,r)>piv \173 r=r-1; \175\n", f);
+    fputs("        if l<=r \173 let t=mem_get64(a,l); mem_put64(a,l,mem_get64(a,r)); mem_put64(a,r,t); l=l+1; r=r-1; \175 \175\n", f);
+    fputs("      if lo<r \173 mem_put64(st,sp,lo); sp=sp+1; mem_put64(st,sp,r); sp=sp+1; \175\n", f);
+    fputs("      if l<hi \173 mem_put64(st,sp,l); sp=sp+1; mem_put64(st,sp,hi); sp=sp+1; \175 \175 \175\n", f);
+    fputs("  say mem_get64(a,n>>1); return 0;\n\175\n", f); fclose(f);
+
     // C sources (Clang -O3 & GCC -O3)
     snprintf(p, 256, "%s/c_lcg.c", d); f = fopen(p, "w");
     fputs("#include <stdio.h>\n#include <stdint.h>\nint main(void)\173uint32_t x=1;for(uint32_t o=0;o<50000;o++)for(uint32_t i=0;i<1000000;i++)x=x*1664525u+1013904223u;printf(\"%u\\n\",x);return 0;\175\n", f); fclose(f);
@@ -143,6 +154,19 @@ static void pb_write_sources(const char* d) {
     snprintf(p, 256, "%s/c_hash.c", d); f = fopen(p, "w");
     fputs("#include <stdio.h>\n#include <stdint.h>\nint main(void)\173uint32_t h=2166136261u;for(uint32_t i=0;i<50000000;i++)h=(h^(i&255u))*16777619u;printf(\"%u\\n\",h);return 0;\175\n", f); fclose(f);
 
+    snprintf(p, 256, "%s/c_matmul.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\nint main(void)\173int n=256;int64_t* a=malloc(65536*8),*b=malloc(65536*8),*c=malloc(65536*8);\n", f);
+    fputs("for(int i=0;i<65536;i++)\173a[i]=(i*17+3)&255;b[i]=(i*31+7)&255;\175\n", f);
+    fputs("for(int r=0;r<n;r++)for(int col=0;col<n;col++)\173int64_t s=0;for(int k=0;k<n;k++)s+=a[r*n+k]*b[k*n+col];c[r*n+col]=s;\175\n", f);
+    fputs("printf(\"%lld\\n\",(long long)c[32896]);return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_qsort.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\nint main(void)\173int n=200000;int64_t* a=malloc(n*8),*st=malloc(16384);\n", f);
+    fputs("int64_t x=1234567;for(int i=0;i<n;i++)\173x=(x*1664525+1013904223)&0xFFFFFF;a[i]=x;\175int sp=0;st[sp++]=0;st[sp++]=n-1;\n", f);
+    fputs("while(sp>0)\173int hi=st[--sp],lo=st[--sp];if(lo<hi)\173int64_t piv=a[(lo+hi)>>1];int l=lo,r=hi;\n", f);
+    fputs("while(l<=r)\173while(a[l]<piv)l++;while(a[r]>piv)r--;if(l<=r)\173int64_t t=a[l];a[l]=a[r];a[r]=t;l++;r--;\175\175\n", f);
+    fputs("if(lo<r)\173st[sp++]=lo;st[sp++]=r;\175if(l<hi)\173st[sp++]=l;st[sp++]=hi;\175\175\175printf(\"%lld\\n\",(long long)a[n>>1]);return 0;\175\n", f); fclose(f);
+
     // Rust (-O)
     snprintf(p, 256, "%s/pb.rs", d); f = fopen(p, "w");
     fputs("fn fib(n:i32)->i32\173if n<=1\173n\175else\173fib(n-1)+fib(n-2)\175\175\nfn main()\173\n  let a:Vec<String>=std::env::args().collect(); let m=&a[1];\n", f);
@@ -151,6 +175,13 @@ static void pb_write_sources(const char* d) {
     fputs("  else if m==\"xs\"\173let mut x:i32=123456789;for _ in 0..50000000\173x^=x<<13;x^=x>>17;x^=x<<5;\175 println!(\"\173\175\",x);\175\n", f);
     fputs("  else if m==\"fib\"\173println!(\"\173\175\",fib(36));\175\n", f);
     fputs("  else if m==\"sieve\"\173let mut p=vec![1u8;1000000];let mut d=2;while d*d<1000000\173if p[d]!=0\173let mut k=d*d;while k<1000000\173p[k]=0;k+=d;\175\175d+=1;\175 let c:usize=p[2..].iter().filter(|&&v|v!=0).count();println!(\"\173\175\",c);\175\n", f);
+    fputs("  else if m==\"matmul\"\173let n=256usize;let mut a=vec![0i64;n*n];let mut b=vec![0i64;n*n];let mut c=vec![0i64;n*n];\n", f);
+    fputs("    for i in 0..n*n\173a[i]=((i*17+3)&255)as i64;b[i]=((i*31+7)&255)as i64;\175for r in 0..n\173for col in 0..n\173\n", f);
+    fputs("    let mut s=0i64;for k in 0..n\173s+=a[r*n+k]*b[k*n+col];\175c[r*n+col]=s;\175\175println!(\"\173\175\",c[32896]);\175\n", f);
+    fputs("  else if m==\"qsort\"\173let n=200000usize;let mut a=vec![0i64;n];let mut x:i64=1234567;for i in 0..n\173x=(x.wrapping_mul(1664525).wrapping_add(1013904223))&0xFFFFFF;a[i]=x;\175\n", f);
+    fputs("    let mut st=vec![(0isize,n as isize-1)];while let Some((lo,hi))=st.pop()\173if lo<hi\173let piv=a[((lo+hi)>>1)as usize];let(mut l,mut r)=(lo,hi);\n", f);
+    fputs("      while l<=r\173while a[l as usize]<piv\173l+=1;\175while a[r as usize]>piv\173r-=1;\175if l<=r\173a.swap(l as usize,r as usize);l+=1;r-=1;\175\175\n", f);
+    fputs("      if lo<r\173st.push((lo,r));\175if l<hi\173st.push((l,hi));\175\175\175println!(\"\173\175\",a[n>>1]);\175\n", f);
     fputs("  else if m==\"hash\"\173let mut h:u32=2166136261;for i in 0u32..50000000\173h=(h^(i&255)).wrapping_mul(16777619);\175 println!(\"\173\175\",h);\175\n", f);
     fputs("\175\n", f); fclose(f);
 }
@@ -166,14 +197,14 @@ fn main(argc: int, argv: char**) -> int {
     pb_write_sources(wd);
 
     PbRow rows[8]; memset(rows, 0, sizeof(rows)); int n_rows = 0;
-    const char* wnames[6] = { "lcg", "sum", "xs", "fib", "sieve", "hash" };
+    const char* wnames[8] = { "lcg", "sum", "xs", "fib", "sieve", "hash", "matmul", "qsort" };
 
     // 1. SodiumPlus
     {
         PbRow* r = &rows[n_rows++]; strcpy(r->name, "SodiumPlus");
         printf("[pb] benchmarking SodiumPlus (50B/50M/1M)...\n");
-        double csum = 0.0; int64_t bsz = 0; double ms[6];
-        for (int w = 0; w < 6; w++) {
+        double csum = 0.0; int64_t bsz = 0; double ms[8];
+        for (int w = 0; w < 8; w++) {
             char sp[256]; char bp[256];
             snprintf(sp, 256, "%s/w_%s.sdp", wd, wnames[w]);
             snprintf(bp, 256, "%s/sdp_%s", wd, wnames[w]);
@@ -184,9 +215,9 @@ fn main(argc: int, argv: char**) -> int {
                 ms[w] = pb_bench_bin(bp, 0, 0, 2);
             } else ms[w] = -1.0;
         }
-        r->ok = true; r->cmp_ms = csum / 6.0; r->bin_sz = bsz;
-        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5];
-        r->total_ms = 0.0; for (int w = 0; w < 6; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
+        r->ok = true; r->cmp_ms = csum / 8.0; r->bin_sz = bsz;
+        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5]; r->matmul_ms=ms[6]; r->qsort_ms=ms[7];
+        r->total_ms = 0.0; for (int w = 0; w < 8; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
     }
 
     // 2. Clang -O3 & GCC -O3
@@ -196,8 +227,8 @@ fn main(argc: int, argv: char**) -> int {
         if (!pb_has_bin(ccs[ci])) continue;
         PbRow* r = &rows[n_rows++]; strcpy(r->name, ccl[ci]);
         printf("[pb] benchmarking %s...\n", ccl[ci]);
-        double csum = 0.0; int64_t bsz = 0; double ms[6];
-        for (int w = 0; w < 6; w++) {
+        double csum = 0.0; int64_t bsz = 0; double ms[8];
+        for (int w = 0; w < 8; w++) {
             char sp[256]; char bp[256];
             snprintf(sp, 256, "%s/c_%s.c", wd, wnames[w]);
             snprintf(bp, 256, "%s/c_%d_%s", wd, ci, wnames[w]);
@@ -208,9 +239,9 @@ fn main(argc: int, argv: char**) -> int {
                 ms[w] = pb_bench_bin(bp, 0, 0, 2);
             } else ms[w] = -1.0;
         }
-        r->ok = true; r->cmp_ms = csum / 6.0; r->bin_sz = bsz;
-        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5];
-        r->total_ms = 0.0; for (int w = 0; w < 6; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
+        r->ok = true; r->cmp_ms = csum / 8.0; r->bin_sz = bsz;
+        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5]; r->matmul_ms=ms[6]; r->qsort_ms=ms[7];
+        r->total_ms = 0.0; for (int w = 0; w < 8; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
     }
 
     // 3. Rust (-O)
@@ -219,9 +250,9 @@ fn main(argc: int, argv: char**) -> int {
         char sp[256]; char bp[256]; snprintf(sp, 256, "%s/pb.rs", wd); snprintf(bp, 256, "%s/pb_rs", wd);
         int rc = 0; r->cmp_ms = pb_exec_lim("rustc", "-O", sp, "-o", bp, 30000, &rc);
         r->ok = (rc == 0); r->bin_sz = pb_file_size(bp);
-        double* dsts[6] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms };
+        double* dsts[8] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms, &r->matmul_ms, &r->qsort_ms };
         r->total_ms = 0.0;
-        for (int w = 0; w < 6; w++) {
+        for (int w = 0; w < 8; w++) {
             double v = (rc == 0) ? pb_bench_bin(bp, (char*)wnames[w], 0, 2) : -1.0;
             *dsts[w] = v; if (v > 0.0) r->total_ms += v;
         }
@@ -244,7 +275,7 @@ fn main(argc: int, argv: char**) -> int {
     }
 
     printf("\n==============================================================================================================\n");
-    printf("  ProgramBench Aggressive | LCG 50B | SUM 50B | XS 50M | FIB 36 | SIEVE 1M | HASH 50M (>10s = capped)\n");
+    printf("  ProgramBench Ultra-Aggressive | LCG 50B | SUM 50B | XS 50M | FIB 36 | SIEVE 1M | HASH 50M | MATMUL 256 | QSORT 200K\n");
     printf("==============================================================================================================\n");
     printf("%-13s | %-10s | %-8s | %-16s | %-16s | %-16s | %-16s\n",
            "Runtime", "Compile", "Size", "LCG 50B", "SUM 50B", "XS 50M", "FIB 36");
@@ -279,8 +310,9 @@ fn main(argc: int, argv: char**) -> int {
         pb_fmt_x(r->bin_sz > 0 ? (double)r->bin_sz : -1.0, (double)b_sz, xs, 16);
         char g1[32]; char g2[32]; char g3[32];
         snprintf(g1, 32, "%s (%s)", s1, x1); snprintf(g2, 32, "%s (%s)", s2, x2); snprintf(g3, 32, "%s (%s)", s3, x3);
-        printf("%-13s | %-18s | %-18s | %-18s | %-12s | %-12s\n",
-               r->name, g1, g2, g3, xc, xs);
+        char mm[24], qs[24]; pb_fmt_ms(r->matmul_ms, mm, 24); pb_fmt_ms(r->qsort_ms, qs, 24);
+        printf("%-13s | %-18s | %-18s | %-18s | %-12s | %-12s | MM=%s | QS=%s\n",
+               r->name, g1, g2, g3, xc, xs, mm, qs);
     }
     printf("==============================================================================================================\n");
 

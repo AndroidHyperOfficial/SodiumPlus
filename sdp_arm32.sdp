@@ -1464,7 +1464,7 @@ fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> boo
     char* src = nat_load_with_imports(src_path);
     if (!src) return false;
     static NatComp g_a32_nc; static bool g_a32_init=false;
-    if(!g_a32_init){g_a32_nc.toks=(NatTok*)malloc(131072*sizeof(NatTok));g_a32_nc.code=ByteBuf_new(65536);g_a32_nc.rodata=ByteBuf_new(16384);g_a32_init=true;}
+    if(!g_a32_init){g_a32_nc.toks=(NatTok*)malloc(131072*sizeof(NatTok));g_a32_nc.code=ByteBuf_new(32768);g_a32_nc.rodata=ByteBuf_new(8192);g_a32_init=true;}
     NatComp* nc=&g_a32_nc; nc->pos=0; nc->cnt=0; nc->str_cnt=0; nc->fn_cnt=0; nc->call_cnt=0; nc->loc_cnt=0; nc->ret_cnt=0; nc->defer_cnt=0; nc->win_iat_cnt=0; nc->code.len=0; nc->rodata.len=0;
     struct timespec _sp_t0; if (_do_t) clock_gettime(CLOCK_MONOTONIC, &_sp_t0);
     nc->cnt=nat_tokenize(src,nc->toks);

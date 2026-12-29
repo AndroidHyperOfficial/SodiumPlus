@@ -106,6 +106,7 @@ fn m_emit_startup(ctx: int) {
 
 fn m_emit_helpers(ctx: int) {
     ctx[22] = ctx[5];
+    m_push_d(ctx, 2); m_push_d(ctx, 3);
     m_link(ctx, 32);
     m_mov_an_dn(ctx, 1, 6); m_subi(ctx, 1, 1); m_mova_dn(ctx, 0, 1);
     m_moveq(ctx, 1, 10); m_movb_st(ctx, 0, 1);
@@ -121,9 +122,10 @@ fn m_emit_helpers(ctx: int) {
     m_moveq(ctx, 1, 45); m_movb_st(ctx, 0, 1); m_patch_b(ctx, sm, ctx[5]);
     m_mov_an_dn(ctx, 3, 6); m_mov_an_dn(ctx, 2, 0); m_sub(ctx, 3, 2);
     m_moveq(ctx, 1, 1); m_moveq(ctx, 0, 4); m_trap0(ctx);
-    m_unlk(ctx); m_rts(ctx);
+    m_unlk(ctx); m_pop_d(ctx, 3); m_pop_d(ctx, 2); m_rts(ctx);
 
     ctx[23] = ctx[5];
+    m_push_d(ctx, 2); m_push_d(ctx, 3);
     m_movrr(ctx, 2, 0); m_mova_dn(ctx, 0, 0); m_moveq(ctx, 3, 0); let sl = ctx[5];
     m_movb_ld(ctx, 1, 0); m_tst(ctx, 1); let se = m_bcc_l(ctx, 0, 0);
     m_addi(ctx, 3, 1); m_mov_an_dn(ctx, 1, 0); m_addi(ctx, 1, 1); m_mova_dn(ctx, 0, 1);
@@ -132,7 +134,7 @@ fn m_emit_helpers(ctx: int) {
     m_moveq(ctx, 1, 10); m_push_d(ctx, 1);
     m_mov_an_dn(ctx, 2, 7); m_addi(ctx, 2, 3);
     m_moveq(ctx, 1, 1); m_moveq(ctx, 3, 1); m_moveq(ctx, 0, 4); m_trap0(ctx);
-    m_addq_sp(ctx, 4); m_rts(ctx);
+    m_addq_sp(ctx, 4); m_pop_d(ctx, 3); m_pop_d(ctx, 2); m_rts(ctx);
 }
 
 fn m_emit_ir(ctx: int, nparams: int) {

@@ -1948,11 +1948,11 @@ fn p6_std(ctx: int, rs: int, ra: int, ds: int) {
 }
 fn p6_ll(ctx: int, rt: int, idx: int) {
     if idx < 7 { p6_mr(ctx, rt, 14 + idx); }
-    else { p6_ld(ctx, rt, 1, 112 + (idx - 7) * 8); }
+    else { p6_ld(ctx, rt, 31, 112 + (idx - 7) * 8); }
 }
 fn p6_sl(ctx: int, idx: int, rs: int) {
     if idx < 7 { p6_mr(ctx, 14 + idx, rs); }
-    else { p6_std(ctx, rs, 1, 112 + (idx - 7) * 8); }
+    else { p6_std(ctx, rs, 31, 112 + (idx - 7) * 8); }
 }
 fn p6_pic_str(ctx: int, s: int, reg: int) {
     let sl = s_len(s); let ro = ctx[6]; let rl = ctx[7];
@@ -2175,7 +2175,7 @@ fn p64_compile(ctx: int, out_p: int) -> int {
     c_u32(ctx, 0x3C800200); // lis r4, 0x200 (32MB)
     p6_imm(ctx, 5, 3); p6_imm(ctx, 6, 0x22); p6_imm(ctx, 7, -1); p6_imm(ctx, 8, 0);
     c_u32(ctx, 0x44000002); // sc
-    p6_mr(ctx, 28, 3); c_u32(ctx, 0x3CA00200); c_u32(ctx, 0x7FA35214); // r29 = r3 + 32MB
+    p6_mr(ctx, 28, 3); c_u32(ctx, 0x3CA00200); c_u32(ctx, 0x7FA32A14); // r29 = r3 + 32MB
     c_u32(ctx, 0xF821FFB1); // stdu r1, -80(r1)
     cp[0] = ctx[5]; cp[1] = "main"; ctx[14] = 1;
     c_u32(ctx, 0x48000001); // bl main
@@ -2222,13 +2222,14 @@ fn p64_compile(ctx: int, out_p: int) -> int {
             for pi in 0..pc { p_add_loc(ctx, pnm[pi]); }
             c_u32(ctx, 0xF821FE01); // stdu r1, -512(r1)
             c_u32(ctx, 0x7C0802A6); c_u32(ctx, 0xF8010210); // mflr r0; std r0, 528(r1)
+            p6_std(ctx, 31, 1, 88); p6_mr(ctx, 31, 1);
             for k in 0..7 { p6_std(ctx, 14 + k, 1, 32 + k * 8); }
             for pi in 0..pc { p6_sl(ctx, pi, 3 + pi); }
             p6_block(ctx); p6_imm(ctx, 3, 0);
             c_u32(ctx, 0xF821FFF1); p6_std(ctx, 3, 1, 0); p6_defers(ctx); p6_ld(ctx, 3, 1, 0); c_u32(ctx, 0x38210010);
             let ep = ctx[5]; let rp = ctx[18]; for i in 0..ctx[19] { p6_patch(ctx, rp[i], ep); } ctx[19] = 0;
             for k in 0..7 { p6_ld(ctx, 14 + k, 1, 32 + k * 8); }
-            p6_ld(ctx, 0, 1, 528); c_u32(ctx, 0x7C0803A6); c_u32(ctx, 0x38210200); c_u32(ctx, 0x4E800020);
+            p6_ld(ctx, 31, 1, 88); p6_ld(ctx, 0, 1, 528); c_u32(ctx, 0x7C0803A6); c_u32(ctx, 0x38210200); c_u32(ctx, 0x4E800020);
         } else { ctx[2] = ctx[2] + 1; }
     }
     for c in 0..ctx[14] { let mut to = 0; for fi in 0..ctx[12] { if s_eq(fns[fi], cp[c * 2 + 1]) { to = fos[fi]; } } p6_patch(ctx, cp[c * 2], to); }
@@ -2383,7 +2384,30 @@ fn p_ir_cmp(ctx: int) -> int {
     return l;
 }
 
-fn p_ir_expr(ctx: int) -> int { return p_ir_cmp(ctx); }
+fn p_ir_and(ctx: int) -> int {
+    let mut l = p_ir_cmp(ctx);
+    while p_eat(ctx, "&&") != 0 {
+        let res = ir_new_vreg(ctx); let l_f = ir_new_label(ctx); let l_e = ir_new_label(ctx);
+        ir_emit(ctx, 18, l_f, l, 0, 0);
+        let r = p_ir_cmp(ctx); let z = ir_new_vreg(ctx); ir_emit(ctx, 2, z, 0, 0, 0);
+        ir_emit(ctx, 15, res, r, z, 1); ir_emit(ctx, 17, l_e, 0, 0, 0);
+        ir_emit(ctx, 16, l_f, 0, 0, 0); ir_emit(ctx, 2, res, 0, 0, 0);
+        ir_emit(ctx, 16, l_e, 0, 0, 0); l = res;
+    }
+    return l;
+}
+fn p_ir_expr(ctx: int) -> int {
+    let mut l = p_ir_and(ctx);
+    while p_eat(ctx, "||") != 0 {
+        let res = ir_new_vreg(ctx); let l_t = ir_new_label(ctx); let l_e = ir_new_label(ctx);
+        ir_emit(ctx, 19, l_t, l, 0, 0);
+        let r = p_ir_and(ctx); let z = ir_new_vreg(ctx); ir_emit(ctx, 2, z, 0, 0, 0);
+        ir_emit(ctx, 15, res, r, z, 1); ir_emit(ctx, 17, l_e, 0, 0, 0);
+        ir_emit(ctx, 16, l_t, 0, 0, 0); ir_emit(ctx, 2, res, 1, 0, 0);
+        ir_emit(ctx, 16, l_e, 0, 0, 0); l = res;
+    }
+    return l;
+}
 
 fn p_ir_block(ctx: int) {
     p_eat_c(ctx, 123);

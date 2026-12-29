@@ -397,7 +397,7 @@ fn wgfx_html2wsod(in_html: char*, out_wsod: char*, suite: uint32_t) -> int {
 }
 
 fn wgfx_gen_android_bridge(dir: char*) -> int {
-    char cmd[512]; snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir); system(cmd);
+    mkdir(dir, 0755);
     char p[512]; snprintf(p, sizeof(p), "%s/wsod_surface.c", dir);
     FILE* f = fopen(p, "w");
     if (!f) return 1;

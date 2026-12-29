@@ -146,8 +146,41 @@ fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
     if (pfx) { snprintf(pbuf,256,"%s/tmp/.sdp_libmain.so",pfx); tmp_so=pbuf; }
     if (!native_compile_file(src_path, tmp_so, "arm64")) return false;
     FILE* sf = fopen(tmp_so, "rb"); if (!sf) return false;
-    fseek(sf,0,SEEK_END); long ssz=ftell(sf); fseek(sf,0,SEEK_SET);
-    uint8_t* sbytes=(uint8_t*)malloc((size_t)ssz); fread(sbytes,1,(size_t)ssz,sf); fclose(sf); remove(tmp_so);
+    fseek(sf,0,SEEK_END); long rsz=ftell(sf); fseek(sf,0,SEEK_SET);
+    uint8_t* rb=(uint8_t*)malloc((size_t)rsz); fread(rb,1,(size_t)rsz,sf); fclose(sf); remove(tmp_so);
+    for (long k = 232; k + 8 <= rsz && k < 360; k += 4) {
+        uint32_t w0 = (uint32_t)rb[k]|((uint32_t)rb[k+1]<<8)|((uint32_t)rb[k+2]<<16)|((uint32_t)rb[k+3]<<24);
+        uint32_t w1 = (uint32_t)rb[k+4]|((uint32_t)rb[k+5]<<8)|((uint32_t)rb[k+6]<<16)|((uint32_t)rb[k+7]<<24);
+        if (w0 == 0xD2800BA8u && w1 == 0xD4000001u) {
+            uint32_t retw = 0xD65F03C0u;
+            rb[k]=(uint8_t)retw; rb[k+1]=(uint8_t)(retw>>8); rb[k+2]=(uint8_t)(retw>>16); rb[k+3]=(uint8_t)(retw>>24); break;
+        }
+    }
+    ByteBuf so = ByteBuf_new(rsz + 512);
+    long csz = rsz - 232; if (csz < 0) csz = 0;
+    long pad = (8 - ((232 + csz) % 8)) % 8;
+    long ho = 232 + csz + pad, sto = ho + 20, syo = sto + 32, dyo = syo + 48, shso = dyo + 96, shdo = shso + 16, tot = shdo + 256;
+    ByteBuf_u32_le(&so,0x464C457F); ByteBuf_u8(&so,2); ByteBuf_u8(&so,1); ByteBuf_u8(&so,1); ByteBuf_u8(&so,0);
+    ByteBuf_u64_le(&so,0); ByteBuf_u16_le(&so,3); ByteBuf_u16_le(&so,0xB7); ByteBuf_u32_le(&so,1);
+    ByteBuf_u64_le(&so,232); ByteBuf_u64_le(&so,64); ByteBuf_u64_le(&so,shdo); ByteBuf_u32_le(&so,0);
+    ByteBuf_u16_le(&so,64); ByteBuf_u16_le(&so,56); ByteBuf_u16_le(&so,3); ByteBuf_u16_le(&so,64); ByteBuf_u16_le(&so,4); ByteBuf_u16_le(&so,1);
+    ByteBuf_u32_le(&so,6); ByteBuf_u32_le(&so,4); ByteBuf_u64_le(&so,64); ByteBuf_u64_le(&so,64); ByteBuf_u64_le(&so,64); ByteBuf_u64_le(&so,168); ByteBuf_u64_le(&so,168); ByteBuf_u64_le(&so,8);
+    ByteBuf_u32_le(&so,1); ByteBuf_u32_le(&so,7); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,tot); ByteBuf_u64_le(&so,tot); ByteBuf_u64_le(&so,0x1000);
+    ByteBuf_u32_le(&so,2); ByteBuf_u32_le(&so,6); ByteBuf_u64_le(&so,dyo); ByteBuf_u64_le(&so,dyo); ByteBuf_u64_le(&so,dyo); ByteBuf_u64_le(&so,96); ByteBuf_u64_le(&so,96); ByteBuf_u64_le(&so,8);
+    for (long k=0; k<csz; k++) ByteBuf_u8(&so, rb[232+k]);
+    for (long k=0; k<pad; k++) ByteBuf_u8(&so, 0);
+    ByteBuf_u32_le(&so,1); ByteBuf_u32_le(&so,2); ByteBuf_u32_le(&so,1); ByteBuf_u32_le(&so,0); ByteBuf_u32_le(&so,0);
+    const char* anm = "\0ANativeActivity_onCreate"; for (int k=0; k<32; k++) ByteBuf_u8(&so, k<26 ? (uint8_t)anm[k] : 0);
+    for (int k=0; k<24; k++) ByteBuf_u8(&so, 0);
+    ByteBuf_u32_le(&so,1); ByteBuf_u8(&so,0x12); ByteBuf_u8(&so,0); ByteBuf_u16_le(&so,1); ByteBuf_u64_le(&so,232); ByteBuf_u64_le(&so,64);
+    ByteBuf_u64_le(&so,4); ByteBuf_u64_le(&so,ho); ByteBuf_u64_le(&so,5); ByteBuf_u64_le(&so,sto); ByteBuf_u64_le(&so,6); ByteBuf_u64_le(&so,syo);
+    ByteBuf_u64_le(&so,10); ByteBuf_u64_le(&so,32); ByteBuf_u64_le(&so,11); ByteBuf_u64_le(&so,24); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,0);
+    const char* shs = "\0.shstrtab"; for (int k=0; k<16; k++) ByteBuf_u8(&so, k<11 ? (uint8_t)shs[k] : 0);
+    for (int k=0; k<16; k++) ByteBuf_u32_le(&so, 0);
+    ByteBuf_u32_le(&so,1); ByteBuf_u32_le(&so,3); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,0); ByteBuf_u64_le(&so,shso); ByteBuf_u64_le(&so,16); ByteBuf_u32_le(&so,0); ByteBuf_u32_le(&so,0); ByteBuf_u64_le(&so,1); ByteBuf_u64_le(&so,0);
+    ByteBuf_u32_le(&so,0); ByteBuf_u32_le(&so,3); ByteBuf_u64_le(&so,2); ByteBuf_u64_le(&so,sto); ByteBuf_u64_le(&so,sto); ByteBuf_u64_le(&so,32); ByteBuf_u32_le(&so,0); ByteBuf_u32_le(&so,0); ByteBuf_u64_le(&so,1); ByteBuf_u64_le(&so,0);
+    ByteBuf_u32_le(&so,0); ByteBuf_u32_le(&so,11); ByteBuf_u64_le(&so,2); ByteBuf_u64_le(&so,syo); ByteBuf_u64_le(&so,syo); ByteBuf_u64_le(&so,48); ByteBuf_u32_le(&so,2); ByteBuf_u32_le(&so,1); ByteBuf_u64_le(&so,8); ByteBuf_u64_le(&so,24);
+    free(rb); uint8_t* sbytes = so.data; long ssz = (long)so.len;
 
     ByteBuf axml = build_min_axml_manifest("com.sodiumplus.nativeapp");
     ByteBuf apk = ByteBuf_new((int64_t)ssz + axml.len + 1024);
@@ -157,7 +190,7 @@ fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
 
     for (int64_t i=0; i<2; i++) {
         crcs[i]=zip_crc32(ptrs[i],lens[i]); lfh_offs[i]=apk.len; int64_t nlen=(int64_t)strlen(names[i]);
-        int64_t pad4=(4-((apk.len+30+nlen)%4))%4;
+        int64_t aln=(i==1)?4096:4; int64_t pad4=(aln-((apk.len+30+nlen)%aln))%aln;
         ByteBuf_u32_le(&apk,0x04034B50); ByteBuf_u16_le(&apk,20); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0);
         ByteBuf_u32_le(&apk,crcs[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u16_le(&apk,nlen); ByteBuf_u16_le(&apk,pad4);
         for (int64_t k=0;k<nlen;k++) ByteBuf_u8(&apk,names[i][k]); for (int64_t k=0;k<pad4;k++) ByteBuf_u8(&apk,0);
