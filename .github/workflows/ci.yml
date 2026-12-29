@@ -110,7 +110,13 @@ jobs:
       - name: Execute on Windows
         shell: pwsh
         run: |
-          .\app_win.exe
-          $rc = $LASTEXITCODE
+          $p = Start-Process -FilePath ".\app_win.exe" -Wait -PassThru -NoNewWindow
+          $rc = $p.ExitCode
           Write-Host "Windows binary exited with: $rc"
-          if ($rc -ne 42) { exit 1 }
+          if ($rc -eq 42) {
+              Write-Host "[SUCCESS] Windows PE32+ binary verified on real Windows!"
+              exit 0
+          } else {
+              Write-Error "Expected exit code 42, but got $rc"
+              exit 1
+          }
