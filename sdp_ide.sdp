@@ -162,11 +162,11 @@ fn sdp_ide_open(start_file: char*) -> int {
             else snprintf(status, sizeof(status), "save failed");
         } else if (c == 2 || c == 18) { // Ctrl+B Build / Ctrl+R Run
             sdp_ide_save_buf(active, lines, lcnt); dirty = 0;
-            char cmd[320];
-            if (c == 2) snprintf(cmd, sizeof(cmd), "./sodiumplus \"%s\" -o ./.ide_out >/tmp/.ide_log 2>&1", active);
-            else        snprintf(cmd, sizeof(cmd), "./sodiumplus \"%s\" -o ./.ide_out >/tmp/.ide_log 2>&1 && ./.ide_out >>/tmp/.ide_log 2>&1", active);
-            int rc = system(cmd);
-            snprintf(status, sizeof(status), "%s rc=%d (see /tmp/.ide_log)", c == 2 ? "build" : "run", rc);
+            char _log[] = ".sdp_ide_log_XXXXXX"; int _lfd = mkstemp(_log); if (_lfd >= 0) close(_lfd);
+            char* _bv[] = { "./sodiumplus", active, "-o", "./.ide_out", 0 };
+            int rc = sdp_exec_argv(_bv, _log);
+            if (rc == 0 && c != 2) { char* _rv[] = { "./.ide_out", 0 }; rc = sdp_exec_argv(_rv, _log); }
+            snprintf(status, sizeof(status), "%s rc=%d (log: %s)", c == 2 ? "build" : "run", rc, _log);
         } else if (c == 14 && fcnt > 0) { // Ctrl+N Next file
             if (dirty) sdp_ide_save_buf(active, lines, lcnt);
             cur_f = (cur_f + 1) % fcnt;
@@ -176,8 +176,8 @@ fn sdp_ide_open(start_file: char*) -> int {
             snprintf(status, sizeof(status), "opened %s", active);
         } else if (c == '\r' || c == '\n') {
             if (lcnt < 511) {
-                for (int i = lcnt; i > cy + 1; i--) strcpy(lines[i], lines[i - 1]);
-                strcpy(lines[cy + 1], &lines[cy][cx]);
+                for (int i = lcnt; i > cy + 1; i--) { strncpy(lines[i], lines[i - 1], 255); lines[i][255] = 0; }
+                strncpy(lines[cy + 1], &lines[cy][cx], 255); lines[cy + 1][255] = '\0';
                 lines[cy][cx] = '\0';
                 lcnt++; cy++; cx = 0; dirty = 1;
             }

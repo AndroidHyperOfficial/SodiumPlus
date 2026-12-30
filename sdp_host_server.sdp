@@ -51,6 +51,7 @@ static bool hs_url_decode(const char* in, char* out, size_t max_n) {
     size_t w = 0;
     for (size_t i = 0; in[i] && w + 1 < max_n; i++) {
         if (in[i] == '%') {
+            if (in[i + 1] == '\0' || in[i + 2] == '\0') return false;
             int hi = hs_hex_val(in[i + 1]); int lo = hs_hex_val(in[i + 2]);
             if (hi < 0 || lo < 0) return false;
             unsigned char ch = (unsigned char)((hi << 4) | lo);
@@ -198,7 +199,7 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
     int got_host = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) { port = (int32_t)atoi(argv[++i]); }
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) { int _p = 0; if (!sdp_parse_port_strict(argv[++i], &_p)) { fprintf(stderr, "host-server: invalid --port\n"); return 1; } port = (int32_t)_p; }
         else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) { strncpy(token, argv[++i], 127); token[127] = '\0'; }
         else if (strcmp(argv[i], "--public") == 0) { is_public = 1; }
         else if (strcmp(argv[i], "--once") == 0)   { test_once = 1; }
@@ -210,14 +211,14 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
         } else if (!got_host) {
             strncpy(host_arg, argv[i], 127); host_arg[127] = '\0';
             char* cl = strrchr(host_arg, ':');
-            if (cl && cl[1] >= '0' && cl[1] <= '9') { port = (int32_t)atoi(cl + 1); *cl = '\0'; }
+            if (cl && cl[1] >= '0' && cl[1] <= '9') { int _hp = 8080; if (!sdp_parse_port_strict(cl + 1, &_hp)) { fprintf(stderr, "host-server: bad port\n"); return 1; } port = (int32_t)_hp; *cl = '\0'; }
             got_host = 1;
         } else if (got_host && allow_cnt == 0 && port == 8080 && argv[i][0] >= '1' && argv[i][0] <= '9' && atoi(argv[i]) > 0 && atoi(argv[i]) <= 65535 && !file_exists(argv[i])) {
             port = (int32_t)atoi(argv[i]);
         } else if (allow_cnt < 64) {
             const char* fn = argv[i];
             if (fn[0] == '.' && fn[1] == '/') fn += 2;
-            strncpy(allow_files[allow_cnt++], fn, 255);
+            strncpy(allow_files[allow_cnt], fn, 255); allow_files[allow_cnt][255] = '\0'; allow_cnt++;
         }
     }
 
@@ -246,9 +247,8 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
     }
 
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        // If binding directly to an external/domain IP fails (e.g. behind NAT), bind INADDR_ANY while keeping Host verification!
-        addr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(srv); fprintf(stderr, "host-server: bind() failed on %s:%d\n", host_arg, (int)port); return 1;
+        if (0) {
             close(srv); fprintf(stderr, "host-server: bind() failed on port %d\n", (int)port); return 1;
         }
     }
@@ -308,7 +308,7 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
             if (!hs_extract_hdr(req, "host", hdr_host, sizeof(hdr_host))) {
                 hs_send_err(cfd, 400, "Bad Request", "Missing Host header\n"); close(cfd); continue;
             }
-            char* hcol = strchr(hdr_host, ':'); if (hcol) *hcol = '\0';
+            /* IPv4 & [IPv6] ports handled by hs_strip_port() */
             for (int k = 0; hdr_host[k]; k++) if (hdr_host[k] >= 'A' && hdr_host[k] <= 'Z') hdr_host[k] = (char)(hdr_host[k] + 32);
             bool host_ok = ((hs_strip_port(hdr_host), strcmp(hdr_host, host_arg)) == 0 ||
                             (strcmp(host_arg, "127.0.0.1") == 0 && (hs_strip_port(hdr_host), strcmp(hdr_host, "localhost")) == 0));
@@ -329,7 +329,7 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
                 if (!hs_extract_hdr(req, "x-sdp-token", got_tok, sizeof(got_tok))) {
                     char auth[256] = "";
                     if (hs_extract_hdr(req, "authorization", auth, sizeof(auth)) && strncmp(auth, "Bearer ", 7) == 0) {
-                        strncpy(got_tok, auth + 7, 255);
+                        strncpy(got_tok, auth + 7, 255); got_tok[255] = 0;
                     }
                 }
             }
@@ -380,7 +380,7 @@ fn sdp_host_server_cli(argc: int, argv: char**) -> int {
 
         // 6. realpath() containment check against symlink escapes
         char full[PATH_MAX];
-        if (rel[0] == '\0') strcpy(full, root_real);
+        if (rel[0] == '0') snprintf(full, sizeof(full), "%s", root_real);
         else snprintf(full, sizeof(full), "%s/%s", root_real, rel);
         char canon[PATH_MAX];
         if (!realpath(full, canon) || strncmp(canon, root_real, root_len) != 0 ||

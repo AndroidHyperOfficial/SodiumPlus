@@ -1,3 +1,4 @@
+int64_t sdp_lsp2_stdio(void);
 // Compiler Tooling Extensions (sdp_tools_ext.sdp): lint (-Wall), sign/verify, lsp
 
 import sdp_std;
@@ -44,7 +45,7 @@ fn tx_sign_file(path: char*, key_str: char*) -> int {
 }
 
 // Minimal JSON-RPC LSP stdio responder (supports initialize / completion / shutdown)
-fn tx_lsp_stdio(void) -> int {
+fn tx_lsp_stdio(void) -> int { return sdp_lsp2_stdio();
     char buf[4096];
     while (fgets(buf, sizeof(buf), stdin)) {
         if (strstr(buf, "\"initialize\"")) {

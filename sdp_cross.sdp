@@ -142,7 +142,7 @@ fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
 }
 
 fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
-    char* tmp_so = "/tmp/.sdp_libmain.so"; const char* pfx = getenv("PREFIX"); char pbuf[256];
+    char _tso[] = "/tmp/.sdp_so_XXXXXX"; int _sf = mkstemp(_tso); if (_sf >= 0) close(_sf); char* tmp_so = _tso; const char* pfx = getenv("PREFIX"); char pbuf[256];
     if (pfx) { snprintf(pbuf,256,"%s/tmp/.sdp_libmain.so",pfx); tmp_so=pbuf; }
     if (!native_compile_file(src_path, tmp_so, "arm64")) return false;
     FILE* sf = fopen(tmp_so, "rb"); if (!sf) return false;
@@ -211,10 +211,19 @@ fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
     if (!ok_w) return false;
 
     // Auto-sign APK v1/v2 if apksigner + keytool exist in Termux
-    if (system("command -v apksigner >/dev/null 2>&1") == 0) {
-        char scmd[1024];
-        snprintf(scmd, 1024, "KS=\"$HOME/.sdp_debug.jks\"; if [ ! -f \"$KS\" ] && command -v keytool >/dev/null 2>&1; then keytool -genkey -v -keystore \"$KS\" -storepass android -alias sodiumplus -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=SodiumPlus,O=AndroidHyper,C=IQ\" >/dev/null 2>&1; fi; if [ -f \"$KS\" ]; then apksigner sign --ks \"$KS\" --ks-pass pass:android --key-pass pass:android \"%s\" && echo \"[apk] signed v1/v2 with $KS\"; fi", out_apk);
-        system(scmd);
+    if (sdp_has_executable("apksigner")) {
+        const char* _hm = getenv("HOME"); const char* _kp = getenv("SDP_KS_PASS");
+        if (_hm && _kp && _kp[0]) {
+            char _ks[512]; snprintf(_ks, sizeof(_ks), "%s/.sdp_debug.jks", _hm);
+            if (access(_ks, F_OK) != 0 && sdp_has_executable("keytool")) {
+                char* _kv[] = { "keytool", "-genkeypair", "-keystore", _ks, "-storepass:env", "SDP_KS_PASS", "-keypass:env", "SDP_KS_PASS", "-alias", "sodiumplus", "-keyalg", "EC", "-groupname", "secp256r1", "-validity", "365", "-dname", "CN=SodiumPlus", 0 };
+                sdp_exec_argv(_kv, 0);
+            }
+            if (access(_ks, F_OK) == 0) {
+                char* _av[] = { "apksigner", "sign", "--ks", _ks, "--ks-pass", "env:SDP_KS_PASS", "--key-pass", "env:SDP_KS_PASS", out_apk, 0 };
+                if (sdp_exec_argv(_av, 0) == 0) printf("[apk] signed with %s\n", _ks);
+            }
+        } else { printf("[apk] set SDP_KS_PASS to auto-sign %s\n", out_apk); }
     } else {
         printf("[apk] zipaligned unsigned .apk ready. To sign on Termux: pkg install -y apksigner openjdk-17\n");
     }

@@ -1,0 +1,230 @@
+// websod_v2_lang.sdp — Verified Call-Frame VM, Reactive Signals, 2-Pass Flex/Col Layout
+// Pure deterministic region memory: zero GC, zero JVM.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WVM2_REGS       64
+#define WVM2_FRAMES     64
+#define WVM2_MEM        4096
+#define WVM2_OK         0
+#define WVM2_ERR_VER    1
+#define WVM2_ERR_GAS    2
+#define WVM2_ERR_OOB    3
+#define WVM2_ERR_CAP    4
+#define WVM2_ERR_STK    5
+#define WVM2_ERR_OP     6
+#define WVM2_ERR_PC     7
+
+typedef struct { int64_t ret_pc; uint32_t ret_dst; } Wvm2Frame;
+
+typedef struct {
+    int64_t   r[WVM2_REGS];
+    int64_t   mem[WVM2_MEM];
+    Wvm2Frame fr[WVM2_FRAMES];
+    int32_t   sp;
+    uint32_t  caps;
+    uint64_t  gas;
+    uint32_t* fb;
+    SdpRegion frame_arena;
+} Wvm2Ctx;
+
+static inline uint32_t wvm2_abc(uint32_t op, uint32_t a, uint32_t b, uint32_t c) {
+    return (op & 0xFFu) | ((a & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((c & 0xFFu) << 24);
+}
+static inline uint32_t wvm2_asbx(uint32_t op, uint32_t a, int32_t sbx) {
+    return (op & 0xFFu) | ((a & 0xFFu) << 8) | (((uint32_t)sbx & 0xFFFFu) << 16);
+}
+
+// Static verifier: rejects bad opcodes, OOB regs/jumps, and missing caps BEFORE running
+fn wvm2_verify(code:uint32_t*, n:int64_t, caps:uint32_t) -> bool {
+    if (!code || n <= 0 || n > 65536) return false;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t ins = code[i], op = ins & 0xFFu;
+        uint32_t a = (ins >> 8) & 0xFFu, b = (ins >> 16) & 0xFFu, c = (ins >> 24) & 0xFFu;
+        int32_t sbx = (int32_t)((ins >> 16) & 0xFFFFu);
+        if (sbx >= 32768) sbx -= 65536;
+        switch (op) {
+        case 0x01u: break;
+        case 0x02u: case 0x1Cu: case 0x70u: if (a >= WVM2_REGS || b >= WVM2_REGS) return false; break;
+        case 0x03u: case 0x14u: case 0x41u: case 0xFFu: if (a >= WVM2_REGS) return false; break;
+        case 0x10u: case 0x11u: case 0x12u: case 0x13u: case 0x15u:
+        case 0x16u: case 0x17u: case 0x18u: case 0x19u: case 0x1Au:
+        case 0x20u: case 0x21u: case 0x22u: case 0x23u: case 0x71u:
+            if (a >= WVM2_REGS || b >= WVM2_REGS || c >= WVM2_REGS) return false; break;
+        case 0x30u: { int64_t t = i + 1 + (int64_t)sbx; if (t < 0 || t >= n) return false; break; }
+        case 0x31u: case 0x32u: {
+            int64_t t = i + 1 + (int64_t)sbx;
+            if (a >= WVM2_REGS || t < 0 || t >= n) return false; break;
+        }
+        case 0x80u: {
+            if (b >= WVM2_REGS || c >= WVM2_REGS) return false;
+            uint32_t req = 0;
+            if (a == 1u) req = WSOD_CAP_CANVAS;
+            else if (a == 3u) req = WSOD_CAP_NET;
+            else if (a == 4u) req = WSOD_CAP_FS_READ;
+            else if (a == 5u) req = WSOD_CAP_FS_WRITE;
+            else return false; // fail closed: no unauthorized/stub svcs
+            if ((caps & req) == 0u) return false;
+            break;
+        }
+        default: return false;
+        }
+    }
+    return true;
+}
+
+fn wvm2_disasm(code:uint32_t*, n:int64_t) {
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t ins = code[i], op = ins & 0xFFu;
+        uint32_t a = (ins >> 8) & 0xFFu, b = (ins >> 16) & 0xFFu, c = (ins >> 24) & 0xFFu;
+        int32_t sbx = (int32_t)((ins >> 16) & 0xFFFFu); if (sbx >= 32768) sbx -= 65536;
+        if (op==0x03u||op==0x14u||op==0x30u||op==0x31u||op==0x32u)
+            printf("  %03lld: op=0x%02x r%u, %d\n", (long long)i, op, a, sbx);
+        else
+            printf("  %03lld: op=0x%02x r%u, r%u, r%u\n", (long long)i, op, a, b, c);
+    }
+}
+
+fn wvm2_exec(ctx:Wvm2Ctx*, code:uint32_t*, n:int64_t, out_ret:int64_t*) -> int {
+    if (!ctx || !wvm2_verify(code, n, ctx->caps)) return WVM2_ERR_VER;
+    int64_t pc = 0;
+    while (true) {
+        if (ctx->gas == 0) return WVM2_ERR_GAS;
+        ctx->gas--;
+        if (pc < 0 || pc >= n) return WVM2_ERR_PC;
+        uint32_t ins = code[pc++], op = ins & 0xFFu;
+        uint32_t a = (ins >> 8) & 0xFFu, b = (ins >> 16) & 0xFFu, c = (ins >> 24) & 0xFFu;
+        int32_t sbx = (int32_t)((ins >> 16) & 0xFFFFu); if (sbx >= 32768) sbx -= 65536;
+        switch (op) {
+        case 0x01u: break;
+        case 0x02u: ctx->r[a] = ctx->r[b]; break;
+        case 0x03u: ctx->r[a] = (int64_t)sbx; break;
+        case 0x10u: ctx->r[a] = ctx->r[b] + ctx->r[c]; break;
+        case 0x11u: ctx->r[a] = ctx->r[b] - ctx->r[c]; break;
+        case 0x12u: ctx->r[a] = ctx->r[b] * ctx->r[c]; break;
+        case 0x13u: ctx->r[a] = (ctx->r[c] && !(ctx->r[b]==INT64_MIN && ctx->r[c]==-1)) ? (ctx->r[b]/ctx->r[c]) : 0; break;
+        case 0x14u: ctx->r[a] += (int64_t)sbx; break;
+        case 0x15u: ctx->r[a] = (ctx->r[c] && !(ctx->r[b]==INT64_MIN && ctx->r[c]==-1)) ? (ctx->r[b]%ctx->r[c]) : 0; break;
+        case 0x16u: ctx->r[a] = ctx->r[b] & ctx->r[c]; break;
+        case 0x17u: ctx->r[a] = ctx->r[b] | ctx->r[c]; break;
+        case 0x18u: ctx->r[a] = ctx->r[b] ^ ctx->r[c]; break;
+        case 0x19u: ctx->r[a] = (int64_t)((uint64_t)ctx->r[b] << (ctx->r[c] & 63)); break;
+        case 0x1Au: ctx->r[a] = ctx->r[b] >> (ctx->r[c] & 63); break;
+        case 0x1Cu: ctx->r[a] = 0 - ctx->r[b]; break;
+        case 0x20u: ctx->r[a] = (ctx->r[b] <  ctx->r[c]) ? 1 : 0; break;
+        case 0x21u: ctx->r[a] = (ctx->r[b] == ctx->r[c]) ? 1 : 0; break;
+        case 0x22u: ctx->r[a] = (ctx->r[b] >  ctx->r[c]) ? 1 : 0; break;
+        case 0x23u: ctx->r[a] = (ctx->r[b] <= ctx->r[c]) ? 1 : 0; break;
+        case 0x30u: pc += (int64_t)sbx; break;
+        case 0x31u: if (ctx->r[a]) pc += (int64_t)sbx; break;
+        case 0x32u:
+            if (ctx->sp >= WVM2_FRAMES) return WVM2_ERR_STK;
+            ctx->fr[ctx->sp].ret_pc = pc; ctx->fr[ctx->sp].ret_dst = a; ctx->sp++;
+            pc += (int64_t)sbx; break;
+        case 0x41u: {
+            int64_t val = ctx->r[a];
+            if (ctx->sp > 0) { ctx->sp--; ctx->r[ctx->fr[ctx->sp].ret_dst] = val; pc = ctx->fr[ctx->sp].ret_pc; break; }
+            if (out_ret) *out_ret = val; return WVM2_OK;
+        }
+        case 0xFFu: if (out_ret) *out_ret = ctx->r[a]; return WVM2_OK;
+        case 0x70u: {
+            int64_t ad = ctx->r[b]; if (ad < 0 || ad >= WVM2_MEM) return WVM2_ERR_OOB;
+            ctx->r[a] = ctx->mem[ad]; break;
+        }
+        case 0x71u: {
+            int64_t ad = ctx->r[b]; if (ad < 0 || ad >= WVM2_MEM) return WVM2_ERR_OOB;
+            ctx->mem[ad] = ctx->r[c]; break;
+        }
+        case 0x80u:
+            if (a == 1u && (ctx->caps & WSOD_CAP_CANVAS)) {
+                int64_t x = ctx->r[b], y = ctx->r[c];
+                if (ctx->fb && x >= 0 && x < WSOD_FB_W && y >= 0 && y < WSOD_FB_H)
+                    ctx->fb[y * WSOD_FB_W + x] = ((uint32_t)((x * 4) & 255) << 16) | 0xB4FFu;
+            } else return WVM2_ERR_CAP;
+            break;
+        default: return WVM2_ERR_OP;
+        }
+    }
+}
+
+// Zero-allocation Reactive Signal Graph (UI state propagation without VDOM or GC)
+#define WS_MAX_SIGS 64
+typedef struct { int64_t val[WS_MAX_SIGS]; uint64_t deps[WS_MAX_SIGS]; uint64_t dirty; int32_t cnt; } WsSignals;
+
+fn ws_sig_new(g:WsSignals*, init_val:int64_t) -> int32_t {
+    if (!g || g->cnt >= WS_MAX_SIGS) return -1;
+    int32_t id = g->cnt++; g->val[id] = init_val; g->deps[id] = 0; return id;
+}
+fn ws_sig_link(g:WsSignals*, src:int32_t, dst:int32_t) {
+    if (g && src >= 0 && src < g->cnt && dst >= 0 && dst < g->cnt) g->deps[src] |= (1ULL << dst);
+}
+fn ws_sig_set(g:WsSignals*, id:int32_t, v:int64_t) {
+    if (!g || id < 0 || id >= g->cnt || g->val[id] == v) return;
+    g->val[id] = v;
+    uint64_t q = (1ULL << id), seen = 0;
+    while (q) {
+        int bit = __builtin_ctzll(q); q &= q - 1ULL;
+        if (seen & (1ULL << bit)) continue;
+        seen |= (1ULL << bit); g->dirty |= (1ULL << bit);
+        q |= g->deps[bit];
+    }
+}
+
+// Exact 2-pass Flex/Col layout solver (fixes ws_compiler.sdp's rough card height guess)
+typedef struct { int32_t x, y, w, h, pad, gap, is_row, parent, first, next; } WsBox;
+
+static void ws2_measure(WsBox* bs, int id) {
+    WsBox* b = &bs[id];
+    int c = b->first, n = 0, cw = 0, ch = 0;
+    while (c >= 0) {
+        ws2_measure(bs, c);
+        if (b->is_row) { cw += bs[c].w; if (bs[c].h > ch) ch = bs[c].h; }
+        else           { ch += bs[c].h; if (bs[c].w > cw) cw = bs[c].w; }
+        n++; c = bs[c].next;
+    }
+    if (n > 1) { if (b->is_row) cw += (n - 1) * b->gap; else ch += (n - 1) * b->gap; }
+    if (cw + b->pad * 2 > b->w) b->w = cw + b->pad * 2;
+    if (ch + b->pad * 2 > b->h) b->h = ch + b->pad * 2;
+}
+
+static void ws2_place(WsBox* bs, int id, int ox, int oy) {
+    WsBox* b = &bs[id]; b->x = ox; b->y = oy;
+    int cx = ox + b->pad, cy = oy + b->pad, c = b->first;
+    while (c >= 0) {
+        ws2_place(bs, c, cx, cy);
+        if (b->is_row) cx += bs[c].w + b->gap; else cy += bs[c].h + b->gap;
+        c = bs[c].next;
+    }
+}
+
+fn wvm2_selftest(void) -> int {
+    Wvm2Ctx ctx; memset(&ctx, 0, sizeof(ctx)); ctx.caps = WSOD_CAP_CANVAS; ctx.gas = 10000;
+    // Test CALL/RET + true 64-bit shift (1 << 40)
+    uint32_t prog[7] = {
+        wvm2_asbx(0x03u, 1, 1), wvm2_asbx(0x03u, 2, 40),
+        wvm2_asbx(0x32u, 0, 1), wvm2_abc(0xFFu, 0, 0, 0),
+        wvm2_abc(0x19u, 3, 1, 2), wvm2_abc(0x41u, 3, 0, 0),
+        wvm2_abc(0x01u, 0, 0, 0)
+    };
+    int64_t rv = 0;
+    bool ok = (wvm2_exec(&ctx, prog, 7, &rv) == WVM2_OK) && (rv == (1LL << 40));
+    uint32_t bad_jmp[1] = { wvm2_asbx(0x30u, 0, 99) };
+    ok = ok && !wvm2_verify(bad_jmp, 1, 0);
+    uint32_t bad_cap[1] = { wvm2_abc(0x80u, 4, 0, 0) };
+    ok = ok && !wvm2_verify(bad_cap, 1, WSOD_CAP_CANVAS);
+    WsSignals sg; memset(&sg, 0, sizeof(sg));
+    int s0 = ws_sig_new(&sg, 1), s1 = ws_sig_new(&sg, 2);
+    ws_sig_link(&sg, s0, s1); ws_sig_set(&sg, s0, 9);
+    ok = ok && ((sg.dirty & (1ULL << s1)) != 0);
+    WsBox bs[3] = {
+        {0,0,0,0,10,6,0,-1,1,-1}, {0,0,40,20,0,0,0,0,-1,2}, {0,0,80,30,0,0,0,0,-1,-1}
+    };
+    ws2_measure(bs, 0); ws2_place(bs, 0, 0, 0);
+    ok = ok && (bs[0].w == 100 && bs[0].h == 76 && bs[2].y == 36);
+    printf("[wvm2] %s (verify, call-frame, 64b-shift, fail-closed caps, signals, 2-pass layout)\n",
+           ok ? "selftest OK" : "FAIL");
+    return ok ? 0 : 1;
+}

@@ -1,0 +1,175 @@
+// swp2.sdp — SecureWeb v2.0 (fail-closed hybrid PQ-ready + dual-AEAD + PADME padding)
+#include <time.h>
+
+#define SWP2_MAX_PLAIN     (4 * 1024 * 1024)
+#define SWP2_REKEY_FRAMES  65536ULL
+
+typedef struct {
+    uint8_t  k_tx_cc[32], k_tx_aes[32];
+    uint8_t  k_rx_cc[32], k_rx_aes[32];
+    uint8_t  tr_hash[64];
+    uint64_t tx_seq, rx_seq;
+    bool     active;
+} Swp2Sess;
+
+static void swp2_u64le(uint8_t o[8], uint64_t v) {
+    for (int i = 0; i < 8; i++) o[i] = (uint8_t)(v >> (i * 8));
+}
+static uint64_t swp2_r64le(const uint8_t p[8]) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i]) << (i * 8); return v;
+}
+
+static size_t swp2_padme(size_t n) {
+    if (n < 64) return 64;
+    size_t e = 0, t = n; while (t >>= 1) e++;
+    size_t s = 0, te = e; while (te >>= 1) s++;
+    size_t m = (1ULL << (e > s ? e - s : 0)) - 1ULL;
+    size_t r = (n + m) & ~m;
+    return r > SWP2_MAX_PLAIN ? n : r;
+}
+
+fn swp2_cookie_make(sec:uint8_t*, ip:uint8_t*, ip_len:size_t, epoch:uint64_t, out16:uint8_t*) {
+    uint8_t msg[64]; memset(msg, 0, sizeof(msg));
+    memcpy(msg, ip, ip_len < 48 ? ip_len : 48);
+    swp2_u64le(msg + 48, epoch);
+    uint8_t mac[32]; sdp_hmac_sha256(sec, 32, msg, 56, mac);
+    memcpy(out16, mac, 16); sdp_memzero_strict(mac, 32);
+}
+
+fn swp2_cookie_ok(sec:uint8_t*, ip:uint8_t*, ip_len:size_t, cookie16:uint8_t*) -> bool {
+    uint64_t ep = (uint64_t)time(0) / 30ULL;
+    uint8_t c0[16], c1[16];
+    swp2_cookie_make(sec, ip, ip_len, ep, c0);
+    swp2_cookie_make(sec, ip, ip_len, ep > 0 ? ep - 1 : 0, c1);
+    bool ok = sdp_ct_eq(cookie16, c0, 16) || sdp_ct_eq(cookie16, c1, 16);
+    sdp_memzero_strict(c0, 16); sdp_memzero_strict(c1, 16);
+    return ok;
+}
+
+fn swp2_session_wipe(s:Swp2Sess*) { sdp_secret_unlock_wipe(s, sizeof(Swp2Sess)); }
+
+fn swp2_derive(s:Swp2Sess*, is_cli:bool, psk64:uint8_t*, x_ss32:uint8_t*,
+               pq_ss:uint8_t*, pq_len:size_t, transcript:uint8_t*, tr_len:size_t, req_pq:bool) -> bool {
+    if (!s || !psk64 || !x_ss32 || !transcript || tr_len == 0) return false;
+    if (req_pq && (!pq_ss || pq_len < 32)) return false; // fail closed: no silent downgrade!
+    uint8_t th[64];
+    if (!sdp_sha512_evp(transcript, tr_len, th)) return false;
+    uint8_t ikm[256]; size_t il = 0;
+    memcpy(ikm + il, psk64, 64); il += 64;
+    memcpy(ikm + il, x_ss32, 32); il += 32;
+    if (pq_ss && pq_len > 0 && pq_len <= 64) { memcpy(ikm + il, pq_ss, pq_len); il += pq_len; }
+    uint8_t okm[128]; const char* info = "SWP2-DIR-DUAL-AEAD";
+    bool ok = sdp_hkdf_sha256(th, 64, ikm, il, (uint8_t*)info, strlen(info), okm, sizeof(okm));
+    sdp_memzero_strict(ikm, sizeof(ikm));
+    if (!ok) { sdp_memzero_strict(okm, sizeof(okm)); return false; }
+    sdp_secret_lock(s, sizeof(Swp2Sess));
+    if (is_cli) {
+        memcpy(s->k_tx_cc, okm, 32);      memcpy(s->k_tx_aes, okm + 32, 32);
+        memcpy(s->k_rx_cc, okm + 64, 32); memcpy(s->k_rx_aes, okm + 96, 32);
+    } else {
+        memcpy(s->k_rx_cc, okm, 32);      memcpy(s->k_rx_aes, okm + 32, 32);
+        memcpy(s->k_tx_cc, okm + 64, 32); memcpy(s->k_tx_aes, okm + 96, 32);
+    }
+    sdp_memzero_strict(okm, sizeof(okm));
+    memcpy(s->tr_hash, th, 64);
+    s->tx_seq = 1ULL; s->rx_seq = 1ULL; s->active = true;
+    return true;
+}
+
+static bool swp2_ratchet(uint8_t kcc[32], uint8_t kaes[32], uint8_t th[64], uint64_t sq) {
+    uint8_t salt[72], ikm[64], okm[64];
+    memcpy(salt, th, 64); swp2_u64le(salt + 64, sq);
+    memcpy(ikm, kcc, 32); memcpy(ikm + 32, kaes, 32);
+    const char* info = "SWP2-STEP";
+    bool ok = sdp_hkdf_sha256(salt, 72, ikm, 64, (uint8_t*)info, strlen(info), okm, 64);
+    sdp_memzero_strict(ikm, 64);
+    if (ok) { memcpy(kcc, okm, 32); memcpy(kaes, okm + 32, 32); }
+    sdp_memzero_strict(okm, 64);
+    return ok;
+}
+
+fn swp2_seal(s:Swp2Sess*, dir:uint8_t, pt:uint8_t*, rlen:size_t, out:ByteBuf*) -> bool {
+    if (!s || !s->active || !out || rlen > SWP2_MAX_PLAIN || s->tx_seq >= SWP2_REKEY_FRAMES) return false;
+    size_t plen = swp2_padme(rlen);
+    uint8_t* buf = (uint8_t*)calloc(1, plen + 16);
+    uint8_t* oct = (uint8_t*)malloc(plen + 16);
+    if (!buf || !oct) { free(buf); free(oct); return false; }
+    if (rlen > 0 && pt) memcpy(buf, pt, rlen);
+    uint8_t hdr[21]; memcpy(hdr, "SWP2", 4); swp2_u64le(hdr + 4, s->tx_seq); hdr[12] = dir;
+    for (int i = 0; i < 4; i++) { hdr[13 + i] = (uint8_t)(plen >> (i * 8)); hdr[17 + i] = (uint8_t)(rlen >> (i * 8)); }
+    uint8_t nc[12] = {0}, na[12] = {0}, tc[16], ta[16];
+    swp2_u64le(nc, s->tx_seq); nc[8] = dir; nc[9] = 0xC1u;
+    swp2_u64le(na, s->tx_seq); na[8] = dir; na[9] = 0xA2u;
+    bool ok = sdp_aead_seal_ct(true,  s->k_tx_cc,  nc, hdr, 21, buf, plen, buf, tc);
+    if (ok) { memcpy(buf + plen, tc, 16); ok = sdp_aead_seal_ct(false, s->k_tx_aes, na, hdr, 21, buf, plen + 16, oct, ta); }
+    if (ok) {
+        for (size_t i = 0; i < 21; i++) ByteBuf_u8(out, hdr[i]);
+        for (size_t i = 0; i < plen + 16; i++) ByteBuf_u8(out, oct[i]);
+        for (size_t i = 0; i < 16; i++) ByteBuf_u8(out, ta[i]);
+    }
+    sdp_memzero_strict(buf, plen + 16); sdp_memzero_strict(oct, plen + 16);
+    free(buf); free(oct);
+    return ok;
+}
+
+fn swp2_commit_tx(s:Swp2Sess*) -> bool {
+    if (!s || !s->active) return false;
+    return swp2_ratchet(s->k_tx_cc, s->k_tx_aes, s->tr_hash, s->tx_seq++);
+}
+
+fn swp2_open(s:Swp2Sess*, dir:uint8_t, f:uint8_t*, flen:size_t, out:ByteBuf*) -> bool {
+    if (!s || !s->active || !f || !out || flen < 53 || memcmp(f, "SWP2", 4) != 0 || f[12] != dir) return false;
+    uint64_t sq = swp2_r64le(f + 4);
+    if (sq != s->rx_seq || sq >= SWP2_REKEY_FRAMES) return false;
+    size_t plen = (size_t)f[13] | ((size_t)f[14] << 8) | ((size_t)f[15] << 16) | ((size_t)f[16] << 24);
+    size_t rlen = (size_t)f[17] | ((size_t)f[18] << 8) | ((size_t)f[19] << 16) | ((size_t)f[20] << 24);
+    if (plen > SWP2_MAX_PLAIN || rlen > plen || 21ULL + (uint64_t)plen + 32ULL != (uint64_t)flen) return false;
+    uint8_t nc[12] = {0}, na[12] = {0};
+    swp2_u64le(nc, sq); nc[8] = dir; nc[9] = 0xC1u;
+    swp2_u64le(na, sq); na[8] = dir; na[9] = 0xA2u;
+    uint8_t* mid = (uint8_t*)malloc(plen + 16);
+    uint8_t* pt  = (uint8_t*)malloc(plen + 1);
+    if (!mid || !pt) { free(mid); free(pt); return false; }
+    bool ok = sdp_aead_open_ct(false, s->k_rx_aes, na, f, 21, f + 21, plen + 16, f + 21 + plen + 16, mid);
+    if (ok) ok = sdp_aead_open_ct(true, s->k_rx_cc, nc, f, 21, mid, plen, mid + plen, pt);
+    if (ok) {
+        for (size_t i = 0; i < rlen; i++) ByteBuf_u8(out, pt[i]);
+        s->rx_seq++;
+        ok = swp2_ratchet(s->k_rx_cc, s->k_rx_aes, s->tr_hash, sq);
+    }
+    sdp_memzero_strict(mid, plen + 16); sdp_memzero_strict(pt, plen + 1);
+    free(mid); free(pt);
+    return ok;
+}
+
+fn swp2_selftest(void) -> int {
+    if (!sdp_evp_ready()) { printf("[swp2] FAIL: OpenSSL 3 libcrypto missing\n"); return 1; }
+    uint8_t psk[64], xss[32], pq[32], tr[] = "SWP2-TEST-TRANSCRIPT";
+    if (!sdp_csprng(psk, 64) || !sdp_csprng(xss, 32) || !sdp_csprng(pq, 32)) return 1;
+    Swp2Sess c, sv;
+    if (!swp2_derive(&c, true, psk, xss, pq, 32, tr, sizeof(tr), true)) return 1;
+    if (!swp2_derive(&sv, false, psk, xss, pq, 32, tr, sizeof(tr), true)) return 1;
+    ByteBuf fr = ByteBuf_new(256), pt = ByteBuf_new(256), rp = ByteBuf_new(256);
+    const char* msg = "SecureWeb v2 OK";
+    bool ok = swp2_seal(&c, 1, (uint8_t*)msg, strlen(msg), &fr) && swp2_commit_tx(&c);
+    ok = ok && (fr.len == 21 + 64 + 32); // PADME bucket hides 15-byte plaintext inside 64B!
+    ok = ok && swp2_open(&sv, 1, fr.data, (size_t)fr.len, &pt);
+    ByteBuf_u8(&pt, 0);
+    ok = ok && strcmp((char*)pt.data, msg) == 0;
+    ok = ok && !swp2_open(&sv, 1, fr.data, (size_t)fr.len, &rp); // anti-replay!
+    ok = ok && !swp2_open(&c, 1, fr.data, (size_t)fr.len, &rp);  // anti-reflection!
+    uint8_t csec[32], ck[16], ip[4] = {127, 0, 0, 1};
+    sdp_csprng(csec, 32); swp2_cookie_make(csec, ip, 4, (uint64_t)time(0)/30ULL, ck);
+    ok = ok && swp2_cookie_ok(csec, ip, 4, ck);
+    swp2_session_wipe(&c); swp2_session_wipe(&sv);
+    free(fr.data); free(pt.data); free(rp.data);
+    printf("[swp2] %s (hybrid-PQ-ready=%s, dual-AEAD, PADME, anti-replay, cookie)\n",
+           ok ? "selftest OK" : "FAIL", g_sdp_evp.has_mlkem ? "yes" : "openssl<3.5");
+    return ok ? 0 : 1;
+}
+
+fn swp2_cli(argc:int, argv:char**) -> int {
+    if (argc < 2 || strcmp(argv[1], "selftest") == 0) return swp2_selftest();
+    printf("usage: sodiumplus swp2 selftest\n");
+    return 0;
+}

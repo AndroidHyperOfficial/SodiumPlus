@@ -104,7 +104,7 @@ fn wtls_https_get(host: char*, port: int, path: char*, strict13: bool, pin32: ui
     char req[2048]; int rn = snprintf(req, 2048, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: WebSod-TLS/1.3\r\n\r\n", path, host);
     if (rn > 0 && rn < 2048 && (*g_wtls.ssl_wr)(ssl, req, rn) == rn) {
         char buf[4096]; int n;
-        while ((n = (*g_wtls.ssl_rd)(ssl, buf, 4096)) > 0 && out->len < 4194304)
+        while ((n = (*g_wtls.ssl_rd)(ssl, buf, 4096)) > 0 )
             for (int i = 0; i < n; i++) ByteBuf_u8(out, (unsigned char)buf[i]);
     }
     (*g_wtls.ssl_sh)(ssl); (*g_wtls.ssl_free)(ssl); close(fd); (*g_wtls.ctx_free)(ctx); return 0;
@@ -168,9 +168,9 @@ fn wtls_cli(argc: int, argv: char**) -> int {
         if (strncmp(argv[2], "https://", 8) == 0) {
             char hp[192]; strncpy(hp, argv[2]+8, 191); hp[191]=0; char* sl=strchr(hp,'/');
             char pt[512]="/"; if(sl){strncpy(pt,sl,511);pt[511]=0;*sl=0;}
-            int port=443; char* cl=strrchr(hp,':'); if(cl&&!strchr(hp,']')){port=atoi(cl+1);*cl=0;}
+            int port=443; char* cl=strrchr(hp,':'); if(cl&&!strchr(hp,']')){if (!sdp_parse_port_strict(cl + 1, &port)) { fprintf(stderr, "tls: bad port\n"); return 1; }*cl=0;}
             ByteBuf out=ByteBuf_new(4096); char v[32]="";
-            int rc=wtls_https_get(hp,port,pt,false,0,&out,v,32); if(rc==0)fwrite(out.data,1,(size_t)out.len,stdout);
+            int rc=wtls_https_get(hp, port, pt, true, 0,&out,v,32); if(rc==0)fwrite(out.data,1,(size_t)out.len,stdout);
             free(out.data); return rc==0?0:1;
         }
     }

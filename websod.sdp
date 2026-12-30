@@ -93,7 +93,7 @@ static const char* wsod_suite_name(uint32_t s) {
     if (s == WSOD_CIPHER_AES128_LEGACY)  return "AES-128-GCM (legacy)";
     if (s == WSOD_CIPHER_AES256_DEFAULT) return "AES-256-GCM (default)";
     if (s == WSOD_CIPHER_EXT512_CASCADE) return "WSOD-EXT-512 (ChaCha20 + AES-256-GCM)";
-    if (s == WSOD_CIPHER_EXT1024_PQ)     return "WSOD-EXT-1024 (cascade + ML-KEM-1024 slot)";
+    if (s == WSOD_CIPHER_EXT1024_PQ)     return "WSOD-EXT-1024 (dual-cipher; use swp2 for hybrid ML-KEM-1024)";
     return "unknown";
 }
 
@@ -329,7 +329,7 @@ fn wsod_unpack(path: char*, key_buf: uint8_t*, out_buf: ByteBuf*, out_caps: uint
     uint32_t suite = (uint32_t)raw[6];
     uint32_t caps = wsod_ld32_le(raw + 8);
     uint32_t plen = wsod_ld32_le(raw + 12);
-    if ((long)(36u + plen + 16u) != sz) { free(raw); return false; }
+    if ((uint64_t)plen > UINT64_MAX - 52ULL || 36ULL + (uint64_t)plen + 16ULL != (uint64_t)sz) { free(raw); return false; }
     uint8_t* nonce12 = raw + 16; uint8_t* payload = raw + 36; uint8_t* tag = raw + 36 + plen;
     bool ok_d = false;
     if (suite == WSOD_CIPHER_AES128_LEGACY) ok_d = wsod_aes_gcm_open(key_buf, 16, nonce12, raw, 36, payload, (int64_t)plen, tag);

@@ -1,4 +1,5 @@
 // ProgramBench Aggressive (50B LCG / 50B SUM / 50M XS / FIB 36 / SIEVE 1M / 50M HASH)
+import sdp_safety_fixes;
 import sdp_std;
 import sdp_native_backend;
 import sdp_arm32;
@@ -55,9 +56,7 @@ static void pb_fmt_x(double v, double best, char* out, size_t n) {
     snprintf(out, n, "%sx", num);
 }
 
-static bool pb_has_bin(const char* cmd) {
-    char buf[256]; snprintf(buf, sizeof(buf), "command -v %s >/dev/null 2>&1", cmd);
-    return system(buf) == 0;
+static bool pb_has_bin(const char* cmd) { return sdp_has_executable((char*)cmd);
 }
 
 static int64_t pb_file_size(const char* path) {
@@ -316,6 +315,6 @@ fn main(argc: int, argv: char**) -> int {
     }
     printf("==============================================================================================================\n");
 
-    char rm_cmd[256]; snprintf(rm_cmd, 256, "rm -rf \"%s\"", wd); system(rm_cmd);
+    sdp_rmdir_rf((char*)wd);
     return 0;
 }

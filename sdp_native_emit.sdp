@@ -1,0 +1,471 @@
+bool emit_elf32_arm(ByteBuf* code, char* out_path);
+bool emit_elf64_binary(ByteBuf* code, int64_t e_machine, char* out_path);
+// sdp_native_emit.sdp — Direct IR -> Machine Code -> Static ELF64/ELF32 Emitter
+// ZERO C, ZERO GCC, ZERO CLANG, ZERO LIBC, ZERO GC, ZERO JVM.
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct {
+    char   name[64];
+    int    np, nvr, nlbl;
+    SlIr*  ir;
+    size_t ni;
+    int64_t code_off;
+} NeFn;
+
+// --- Shared Patch List ---
+typedef struct { int64_t off; int32_t tgt; char fn[64]; } NeFix;
+int64_t ne_dispatch_extra(NeFn* fns, int64_t nf, char* ta, char* out);
+
+
+static bool ne_write_pie_elf64(ByteBuf* code, uint16_t em, char* out) {
+    int64_t eo=232, re=eo+code->len, pad=(8-(re%8))%8;
+    int64_t ho=re+pad, so=ho+16, yo=so+8, dy=yo+24, shs=dy+96, shd=shs+16, tot=shd+256;
+    ByteBuf e=ByteBuf_new(tot+16);
+    ByteBuf_u32_le(&e,0x464C457Fu); ByteBuf_u8(&e,2); ByteBuf_u8(&e,1); ByteBuf_u8(&e,1); ByteBuf_u8(&e,0);
+    ByteBuf_u64_le(&e,0); ByteBuf_u16_le(&e,3); ByteBuf_u16_le(&e,em); ByteBuf_u32_le(&e,1);
+    ByteBuf_u64_le(&e,eo); ByteBuf_u64_le(&e,64); ByteBuf_u64_le(&e,shd); ByteBuf_u32_le(&e,0);
+    ByteBuf_u16_le(&e,64); ByteBuf_u16_le(&e,56); ByteBuf_u16_le(&e,3); ByteBuf_u16_le(&e,64); ByteBuf_u16_le(&e,4); ByteBuf_u16_le(&e,1);
+    ByteBuf_u32_le(&e,6); ByteBuf_u32_le(&e,4); ByteBuf_u64_le(&e,64); ByteBuf_u64_le(&e,64); ByteBuf_u64_le(&e,64); ByteBuf_u64_le(&e,168); ByteBuf_u64_le(&e,168); ByteBuf_u64_le(&e,8);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,5); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,tot); ByteBuf_u64_le(&e,tot); ByteBuf_u64_le(&e,0x4000);
+    ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,4); ByteBuf_u64_le(&e,dy); ByteBuf_u64_le(&e,dy); ByteBuf_u64_le(&e,dy); ByteBuf_u64_le(&e,96); ByteBuf_u64_le(&e,96); ByteBuf_u64_le(&e,8);
+    for(int64_t i=0;i<code->len;i++) ByteBuf_u8(&e,code->data[i]);
+    for(int64_t i=0;i<pad;i++) ByteBuf_u8(&e,0);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,1); for(int i=0;i<14;i++) ByteBuf_u32_le(&e,0);
+    ByteBuf_u64_le(&e,4); ByteBuf_u64_le(&e,ho); ByteBuf_u64_le(&e,5); ByteBuf_u64_le(&e,so); ByteBuf_u64_le(&e,6); ByteBuf_u64_le(&e,yo);
+    ByteBuf_u64_le(&e,10); ByteBuf_u64_le(&e,8); ByteBuf_u64_le(&e,11); ByteBuf_u64_le(&e,24); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,0);
+    const char* sn="\0.shstrtab"; for(int i=0;i<16;i++) ByteBuf_u8(&e,i<11?sn[i]:0);
+    for(int i=0;i<8;i++) ByteBuf_u64_le(&e,0);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,3); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,shs); ByteBuf_u64_le(&e,16); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,1); ByteBuf_u64_le(&e,0);
+    ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,3); ByteBuf_u64_le(&e,2); ByteBuf_u64_le(&e,so); ByteBuf_u64_le(&e,so); ByteBuf_u64_le(&e,8); ByteBuf_u64_le(&e,0); ByteBuf_u64_le(&e,1); ByteBuf_u64_le(&e,0);
+    ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,6); ByteBuf_u64_le(&e,2); ByteBuf_u64_le(&e,dy); ByteBuf_u64_le(&e,dy); ByteBuf_u64_le(&e,96); ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,0); ByteBuf_u64_le(&e,8); ByteBuf_u64_le(&e,16);
+    bool ok=sdp_write_file_atomic(out,e.data,(size_t)e.len,0755); free(e.data); return ok;
+}
+static bool ne_write_pie_elf32(ByteBuf* code, uint16_t em, uint32_t ef, char* out) {
+    int64_t eo=148, re=eo+code->len, pad=(4-(re%4))%4;
+    int64_t ho=re+pad, so=ho+16, yo=so+4, dy=yo+16, shs=dy+48, shd=shs+16, tot=shd+160;
+    ByteBuf e=ByteBuf_new(tot+16);
+    ByteBuf_u32_le(&e,0x464C457Fu); ByteBuf_u8(&e,1); ByteBuf_u8(&e,1); ByteBuf_u8(&e,1); ByteBuf_u8(&e,0);
+    ByteBuf_u64_le(&e,0); ByteBuf_u16_le(&e,3); ByteBuf_u16_le(&e,em); ByteBuf_u32_le(&e,1);
+    ByteBuf_u32_le(&e,(uint32_t)eo); ByteBuf_u32_le(&e,52); ByteBuf_u32_le(&e,(uint32_t)shd); ByteBuf_u32_le(&e,ef);
+    ByteBuf_u16_le(&e,52); ByteBuf_u16_le(&e,32); ByteBuf_u16_le(&e,3); ByteBuf_u16_le(&e,40); ByteBuf_u16_le(&e,4); ByteBuf_u16_le(&e,1);
+    ByteBuf_u32_le(&e,6); ByteBuf_u32_le(&e,52); ByteBuf_u32_le(&e,52); ByteBuf_u32_le(&e,52); ByteBuf_u32_le(&e,96); ByteBuf_u32_le(&e,96); ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,4);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,(uint32_t)tot); ByteBuf_u32_le(&e,(uint32_t)tot); ByteBuf_u32_le(&e,5); ByteBuf_u32_le(&e,0x1000);
+    ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,(uint32_t)dy); ByteBuf_u32_le(&e,(uint32_t)dy); ByteBuf_u32_le(&e,(uint32_t)dy); ByteBuf_u32_le(&e,48); ByteBuf_u32_le(&e,48); ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,4);
+    for(int64_t i=0;i<code->len;i++) ByteBuf_u8(&e,code->data[i]);
+    for(int64_t i=0;i<pad;i++) ByteBuf_u8(&e,0);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,1); for(int i=0;i<7;i++) ByteBuf_u32_le(&e,0);
+    ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,(uint32_t)ho); ByteBuf_u32_le(&e,5); ByteBuf_u32_le(&e,(uint32_t)so);
+    ByteBuf_u32_le(&e,6); ByteBuf_u32_le(&e,(uint32_t)yo); ByteBuf_u32_le(&e,10); ByteBuf_u32_le(&e,4);
+    ByteBuf_u32_le(&e,11); ByteBuf_u32_le(&e,16); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0);
+    const char* sn="\0.shstrtab"; for(int i=0;i<16;i++) ByteBuf_u8(&e,i<11?sn[i]:0);
+    for(int i=0;i<10;i++) ByteBuf_u32_le(&e,0);
+    ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,3); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,(uint32_t)shs); ByteBuf_u32_le(&e,16); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,0);
+    ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,3); ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,(uint32_t)so); ByteBuf_u32_le(&e,(uint32_t)so); ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,1); ByteBuf_u32_le(&e,0);
+    ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,6); ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,(uint32_t)dy); ByteBuf_u32_le(&e,(uint32_t)dy); ByteBuf_u32_le(&e,48); ByteBuf_u32_le(&e,2); ByteBuf_u32_le(&e,0); ByteBuf_u32_le(&e,4); ByteBuf_u32_le(&e,8);
+    bool ok=sdp_write_file_atomic(out,e.data,(size_t)e.len,0755); free(e.data); return ok;
+}
+
+// --- ARM64 (AArch64) Encoders ---
+static void ne_a64_u32(ByteBuf* b, uint32_t w) { ByteBuf_u32_le(b, (int64_t)w); }
+static void ne_a64_imm(ByteBuf* b, int rd, int64_t v) {
+    if (v < 0 && v >= -65536) { ne_a64_u32(b, 0x92800000u | (((uint32_t)(~v) & 0xFFFFu) << 5) | (uint32_t)rd); return; }
+    uint64_t u = (uint64_t)v;
+    ne_a64_u32(b, 0xD2800000u | ((uint32_t)(u & 0xFFFFu) << 5) | (uint32_t)rd);
+    if ((u >> 16) & 0xFFFFu) ne_a64_u32(b, 0xF2A00000u | ((uint32_t)((u >> 16) & 0xFFFFu) << 5) | (uint32_t)rd);
+    if ((u >> 32) & 0xFFFFu) ne_a64_u32(b, 0xF2C00000u | ((uint32_t)((u >> 32) & 0xFFFFu) << 5) | (uint32_t)rd);
+    if ((u >> 48) & 0xFFFFu) ne_a64_u32(b, 0xF2E00000u | ((uint32_t)((u >> 48) & 0xFFFFu) << 5) | (uint32_t)rd);
+}
+static void ne_a64_ld(ByteBuf* b, int rt, int vr) {
+    int64_t off = 16 + (int64_t)vr * 8;
+    if (off <= 32760) ne_a64_u32(b, 0xF9400000u | (((uint32_t)(off / 8) & 0xFFFu) << 10) | (29u << 5) | (uint32_t)rt);
+    else { ne_a64_imm(b, 16, off); ne_a64_u32(b, 0x8B1003B0u); ne_a64_u32(b, 0xF9400200u | (uint32_t)rt); }
+}
+static void ne_a64_st(ByteBuf* b, int rt, int vr) {
+    int64_t off = 16 + (int64_t)vr * 8;
+    if (off <= 32760) ne_a64_u32(b, 0xF9000000u | (((uint32_t)(off / 8) & 0xFFFu) << 10) | (29u << 5) | (uint32_t)rt);
+    else { ne_a64_imm(b, 16, off); ne_a64_u32(b, 0x8B1003B0u); ne_a64_u32(b, 0xF9000200u | (uint32_t)rt); }
+}
+static void ne_a64_sp(ByteBuf* b, bool sub, int64_t fsz) {
+    uint32_t op = sub ? 0xD1000000u : 0x91000000u;
+    if (fsz < 4096) ne_a64_u32(b, op | (((uint32_t)fsz & 0xFFFu) << 10) | (31u << 5) | 31u);
+    else { ne_a64_imm(b, 16, fsz); ne_a64_u32(b, (sub ? 0xCB3063FFu : 0x8B3063FFu)); }
+}
+
+static bool ne_emit_a64(NeFn* fns, int nf, char* out_path) {
+    ByteBuf b = ByteBuf_new(16384);
+    NeFix* cf = (NeFix*)calloc(2048, sizeof(NeFix)); int ncf = 0;
+    // _start: bl main; mov x8, #93 (exit); svc #0
+    cf[ncf].off = b.len; strncpy(cf[ncf].fn, "main", 63); ncf++;
+    ne_a64_u32(&b, 0x94000000u);
+    ne_a64_u32(&b, 0xD2800BA8u);
+    ne_a64_u32(&b, 0xD4000001u);
+
+    for (int fi = 0; fi < nf; fi++) {
+        NeFn* f = &fns[fi]; f->code_off = b.len;
+        int64_t fsz = (16 + (int64_t)(f->nvr + 1) * 8 + 15) & ~15LL;
+        int64_t* lbl = (int64_t*)calloc((size_t)(f->nlbl + 4), sizeof(int64_t));
+        NeFix* bf = (NeFix*)calloc((size_t)(f->ni + 16), sizeof(NeFix)); int nbf = 0;
+        ne_a64_sp(&b, true, fsz);
+        ne_a64_u32(&b, 0xF90003FDu); // str x29, [sp, #0]
+        ne_a64_u32(&b, 0xF90007FEu); // str x30, [sp, #8]
+        ne_a64_u32(&b, 0x910003FDu); // mov x29, sp
+        for (int p = 0; p < f->np && p < 8; p++) ne_a64_st(&b, p, p);
+        int64_t loop_off = b.len;
+        int32_t args[8] = {0}; int na = 0;
+        int64_t* ep_fix = (int64_t*)calloc((size_t)(f->ni + 4), sizeof(int64_t)); int nep = 0;
+
+        for (size_t i = 0; i < f->ni; i++) {
+            SlIr* x = &f->ir[i];
+            if (x->op == IR_NOP) continue;
+            if (x->op == IR_LBL) { if (x->d >= 0 && x->d <= f->nlbl) lbl[x->d] = b.len; }
+            else if (x->op == IR_IMM) { ne_a64_imm(&b, 0, x->imm); ne_a64_st(&b, 0, x->d); }
+            else if (x->op == IR_MOV) { ne_a64_ld(&b, 0, x->a); ne_a64_st(&b, 0, x->d); }
+            else if (x->op == IR_NEG) { ne_a64_ld(&b, 0, x->a); ne_a64_u32(&b, 0xCB0003E0u); ne_a64_st(&b, 0, x->d); }
+            else if (x->op == IR_NOT) { ne_a64_ld(&b, 0, x->a); ne_a64_u32(&b, 0xF100001Fu); ne_a64_u32(&b, 0x9A9F17E0u); ne_a64_st(&b, 0, x->d); }
+            else if (x->op == IR_SHL && x->b < 0) {
+                ne_a64_ld(&b, 0, x->a); int sh = x->ex & 63;
+                if (sh > 0) ne_a64_u32(&b, 0xD3400000u | (((uint32_t)(64 - sh) & 63u) << 16) | (((uint32_t)(63 - sh) & 63u) << 10));
+                ne_a64_st(&b, 0, x->d);
+            } else if (x->op >= IR_ADD && x->op <= IR_CMP) {
+                ne_a64_ld(&b, 0, x->a); ne_a64_ld(&b, 1, x->b);
+                if (x->op == IR_ADD) ne_a64_u32(&b, 0x8B010000u);
+                else if (x->op == IR_SUB) ne_a64_u32(&b, 0xCB010000u);
+                else if (x->op == IR_MUL) ne_a64_u32(&b, 0x9B017C00u);
+                else if (x->op == IR_DIV) {
+                    ne_a64_u32(&b, 0xF100003Fu); ne_a64_u32(&b, 0x54000060u);
+                    ne_a64_u32(&b, 0x9AC10C00u); ne_a64_u32(&b, 0x14000002u); ne_a64_u32(&b, 0xD2800000u);
+                } else if (x->op == IR_MOD) {
+                    ne_a64_u32(&b, 0xF100003Fu); ne_a64_u32(&b, 0x54000080u);
+                    ne_a64_u32(&b, 0x9AC10C02u); ne_a64_u32(&b, 0x9B018040u);
+                    ne_a64_u32(&b, 0x14000002u); ne_a64_u32(&b, 0xD2800000u);
+                } else if (x->op == IR_SHL) ne_a64_u32(&b, 0x9AC12000u);
+                else if (x->op == IR_SHR) ne_a64_u32(&b, 0x9AC12800u);
+                else if (x->op == IR_AND) ne_a64_u32(&b, 0x8A010000u);
+                else if (x->op == IR_OR)  ne_a64_u32(&b, 0xAA010000u);
+                else if (x->op == IR_XOR) ne_a64_u32(&b, 0xCA010000u);
+                else {
+                    static const uint32_t cc[6] = { 0, 1, 11, 13, 12, 10 };
+                    ne_a64_u32(&b, 0xEB01001Fu);
+                    ne_a64_u32(&b, 0x9A9F07E0u | (((cc[x->ex % 6] ^ 1u) & 15u) << 12));
+                }
+                ne_a64_st(&b, 0, x->d);
+            } else if (x->op == IR_JMP) {
+                bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ne_a64_u32(&b, 0x14000000u);
+            } else if (x->op == IR_BRZ) {
+                ne_a64_ld(&b, 0, x->a); ne_a64_u32(&b, 0xF100001Fu);
+                bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ne_a64_u32(&b, 0x54000000u);
+            } else if (x->op == IR_ARG) {
+                if (x->d >= 0 && x->d < 8) { args[x->d] = x->a; if (x->d + 1 > na) na = x->d + 1; }
+            } else if (x->op == IR_CALL || x->op == IR_TAIL) {
+                for (int k = 0; k < na && k < 8; k++) ne_a64_ld(&b, k, args[k]);
+                if (x->op == IR_TAIL && strcmp(x->fn, f->name) == 0 && na == f->np) {
+                    for (int k = 0; k < na && k < 8; k++) ne_a64_st(&b, k, k);
+                    int64_t rel = (loop_off - b.len) / 4;
+                    ne_a64_u32(&b, 0x14000000u | ((uint32_t)rel & 0x03FFFFFFu));
+                } else {
+                    cf[ncf].off = b.len; strncpy(cf[ncf].fn, x->fn, 63); ncf++;
+                    ne_a64_u32(&b, 0x94000000u);
+                    if (x->op == IR_TAIL) { ep_fix[nep++] = b.len; ne_a64_u32(&b, 0x14000000u); }
+                    else ne_a64_st(&b, 0, x->d);
+                }
+                na = 0;
+            } else if (x->op == IR_RET) {
+                ne_a64_ld(&b, 0, x->a); ep_fix[nep++] = b.len; ne_a64_u32(&b, 0x14000000u);
+            }
+        }
+        int64_t ep = b.len;
+        for (int k = 0; k < nep; k++) ByteBuf_patch_u32_le(&b, ep_fix[k], (int64_t)(0x14000000u | ((uint32_t)((ep - ep_fix[k]) / 4) & 0x03FFFFFFu)));
+        ne_a64_u32(&b, 0xF94003FDu); ne_a64_u32(&b, 0xF94007FEu);
+        ne_a64_sp(&b, false, fsz); ne_a64_u32(&b, 0xD65F03C0u);
+        for (int k = 0; k < nbf; k++) {
+            int64_t po = bf[k].off, rel = (lbl[bf[k].tgt] - po) / 4;
+            uint32_t orig = (uint32_t)ByteBuf_get_u32_le(&b, po);
+            if ((orig >> 26) == 5u) ByteBuf_patch_u32_le(&b, po, (int64_t)(0x14000000u | ((uint32_t)rel & 0x03FFFFFFu)));
+            else ByteBuf_patch_u32_le(&b, po, (int64_t)((orig & 0xFF00001Fu) | (((uint32_t)rel & 0x7FFFFu) << 5)));
+        }
+        free(lbl); free(bf); free(ep_fix);
+    }
+    for (int k = 0; k < ncf; k++) {
+        int64_t toff = -1;
+        for (int fi = 0; fi < nf; fi++) if (strcmp(fns[fi].name, cf[k].fn) == 0) { toff = fns[fi].code_off; break; }
+        if (toff < 0) { fprintf(stderr, "native-emit: undefined fn '%s'\n", cf[k].fn); free(cf); free(b.data); return false; }
+        ByteBuf_patch_u32_le(&b, cf[k].off, (int64_t)(0x94000000u | ((uint32_t)((toff - cf[k].off) / 4) & 0x03FFFFFFu)));
+    }
+    free(cf);
+    bool ok = ne_write_pie_elf64(&b, 183, out_path); free(b.data); return ok;
+}
+
+// --- x86_64 (AMD64 SysV) Static ELF64 Emitter ---
+static void ne_x64_ld(ByteBuf* b, int reg, int vr) {
+    int32_t dp = -((vr + 1) * 8);
+    ByteBuf_u8(b, reg >= 8 ? 0x4C : 0x48); ByteBuf_u8(b, 0x8B); ByteBuf_u8(b, 0x85 | ((reg & 7) << 3)); ByteBuf_u32_le(b, dp);
+}
+static void ne_x64_st(ByteBuf* b, int reg, int vr) {
+    int32_t dp = -((vr + 1) * 8);
+    ByteBuf_u8(b, reg >= 8 ? 0x4C : 0x48); ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0x85 | ((reg & 7) << 3)); ByteBuf_u32_le(b, dp);
+}
+
+static bool ne_emit_x64(NeFn* fns, int nf, char* out_path) {
+    ByteBuf b = ByteBuf_new(16384);
+    NeFix* cf = (NeFix*)calloc(2048, sizeof(NeFix)); int ncf = 0;
+    ByteBuf_u8(&b, 0xE8); cf[ncf].off = b.len; strncpy(cf[ncf].fn, "main", 63); ncf++; ByteBuf_u32_le(&b, 0);
+    ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x89); ByteBuf_u8(&b, 0xC7);
+    ByteBuf_u8(&b, 0xB8); ByteBuf_u32_le(&b, 60); ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0x05);
+    static const int ar[6] = { 7, 6, 2, 1, 8, 9 };
+
+    for (int fi = 0; fi < nf; fi++) {
+        NeFn* f = &fns[fi]; f->code_off = b.len;
+        int64_t fsz = ((int64_t)(f->nvr + 2) * 8 + 15) & ~15LL;
+        int64_t* lbl = (int64_t*)calloc((size_t)(f->nlbl + 4), sizeof(int64_t));
+        NeFix* bf = (NeFix*)calloc((size_t)(f->ni + 16), sizeof(NeFix)); int nbf = 0;
+        int64_t* ep_fix = (int64_t*)calloc((size_t)(f->ni + 4), sizeof(int64_t)); int nep = 0;
+        ByteBuf_u8(&b, 0x55); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x89); ByteBuf_u8(&b, 0xE5);
+        ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x81); ByteBuf_u8(&b, 0xEC); ByteBuf_u32_le(&b, fsz);
+        for (int p = 0; p < f->np && p < 6; p++) ne_x64_st(&b, ar[p], p);
+        int64_t loop_off = b.len;
+        int32_t args[6] = {0}; int na = 0;
+
+        for (size_t i = 0; i < f->ni; i++) {
+            SlIr* x = &f->ir[i];
+            if (x->op == IR_NOP) continue;
+            if (x->op == IR_LBL) { if (x->d >= 0 && x->d <= f->nlbl) lbl[x->d] = b.len; }
+            else if (x->op == IR_IMM) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0xB8); ByteBuf_u64_le(&b, x->imm); ne_x64_st(&b, 0, x->d); }
+            else if (x->op == IR_MOV) { ne_x64_ld(&b, 0, x->a); ne_x64_st(&b, 0, x->d); }
+            else if (x->op == IR_NEG) { ne_x64_ld(&b, 0, x->a); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0xF7); ByteBuf_u8(&b, 0xD8); ne_x64_st(&b, 0, x->d); }
+            else if (x->op == IR_NOT) { ne_x64_ld(&b, 0, x->a); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x85); ByteBuf_u8(&b, 0xC0); ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0x94); ByteBuf_u8(&b, 0xC0); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xB6); ByteBuf_u8(&b, 0xC0); ne_x64_st(&b, 0, x->d); }
+            else if (x->op == IR_SHL && x->b < 0) {
+                ne_x64_ld(&b, 0, x->a); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0xC1); ByteBuf_u8(&b, 0xE0); ByteBuf_u8(&b, x->ex & 63); ne_x64_st(&b, 0, x->d);
+            } else if (x->op >= IR_ADD && x->op <= IR_CMP) {
+                ne_x64_ld(&b, 0, x->a); ne_x64_ld(&b, 1, x->b);
+                if (x->op == IR_ADD) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x01); ByteBuf_u8(&b, 0xC8); }
+                else if (x->op == IR_SUB) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x29); ByteBuf_u8(&b, 0xC8); }
+                else if (x->op == IR_MUL) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xAF); ByteBuf_u8(&b, 0xC1); }
+                else if (x->op == IR_DIV) { uint8_t s[15]={0x48,0x85,0xC9,0x74,0x07,0x48,0x99,0x48,0xF7,0xF9,0xEB,0x03,0x48,0x31,0xC0}; for(int q=0;q<15;q++) ByteBuf_u8(&b,s[q]); }
+                else if (x->op == IR_MOD) { uint8_t s[18]={0x48,0x85,0xC9,0x74,0x0A,0x48,0x99,0x48,0xF7,0xF9,0x48,0x89,0xD0,0xEB,0x03,0x48,0x31,0xC0}; for(int q=0;q<18;q++) ByteBuf_u8(&b,s[q]); }
+                else if (x->op == IR_SHL) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0xD3); ByteBuf_u8(&b, 0xE0); }
+                else if (x->op == IR_SHR) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0xD3); ByteBuf_u8(&b, 0xF8); }
+                else if (x->op == IR_AND) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x21); ByteBuf_u8(&b, 0xC8); }
+                else if (x->op == IR_OR)  { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x09); ByteBuf_u8(&b, 0xC8); }
+                else if (x->op == IR_XOR) { ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC8); }
+                else {
+                    static const uint8_t cc[6] = { 0x94, 0x95, 0x9C, 0x9E, 0x9F, 0x9D };
+                    ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x39); ByteBuf_u8(&b, 0xC8);
+                    ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, cc[x->ex % 6]); ByteBuf_u8(&b, 0xC0);
+                    ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xB6); ByteBuf_u8(&b, 0xC0);
+                }
+                ne_x64_st(&b, 0, x->d);
+            } else if (x->op == IR_JMP) { ByteBuf_u8(&b, 0xE9); bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ByteBuf_u32_le(&b, 0); }
+            else if (x->op == IR_BRZ) {
+                ne_x64_ld(&b, 0, x->a); ByteBuf_u8(&b, 0x48); ByteBuf_u8(&b, 0x85); ByteBuf_u8(&b, 0xC0);
+                ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0x84); bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ByteBuf_u32_le(&b, 0);
+            } else if (x->op == IR_ARG) {
+                if (x->d >= 0 && x->d < 6) { args[x->d] = x->a; if (x->d + 1 > na) na = x->d + 1; }
+            } else if (x->op == IR_CALL || x->op == IR_TAIL) {
+                for (int k = 0; k < na && k < 6; k++) ne_x64_ld(&b, ar[k], args[k]);
+                if (x->op == IR_TAIL && strcmp(x->fn, f->name) == 0 && na == f->np) {
+                    for (int k = 0; k < na && k < 6; k++) ne_x64_st(&b, ar[k], k);
+                    ByteBuf_u8(&b, 0xE9); ByteBuf_u32_le(&b, loop_off - (b.len + 4));
+                } else {
+                    ByteBuf_u8(&b, 0xE8); cf[ncf].off = b.len; strncpy(cf[ncf].fn, x->fn, 63); ncf++; ByteBuf_u32_le(&b, 0);
+                    if (x->op == IR_TAIL) { ByteBuf_u8(&b, 0xE9); ep_fix[nep++] = b.len; ByteBuf_u32_le(&b, 0); }
+                    else ne_x64_st(&b, 0, x->d);
+                }
+                na = 0;
+            } else if (x->op == IR_RET) { ne_x64_ld(&b, 0, x->a); ByteBuf_u8(&b, 0xE9); ep_fix[nep++] = b.len; ByteBuf_u32_le(&b, 0); }
+        }
+        int64_t ep = b.len;
+        for (int k = 0; k < nep; k++) ByteBuf_patch_u32_le(&b, ep_fix[k], ep - (ep_fix[k] + 4));
+        ByteBuf_u8(&b, 0xC9); ByteBuf_u8(&b, 0xC3); // leave; ret
+        for (int k = 0; k < nbf; k++) ByteBuf_patch_u32_le(&b, bf[k].off, lbl[bf[k].tgt] - (bf[k].off + 4));
+        free(lbl); free(bf); free(ep_fix);
+    }
+    for (int k = 0; k < ncf; k++) {
+        int64_t toff = -1;
+        for (int fi = 0; fi < nf; fi++) if (strcmp(fns[fi].name, cf[k].fn) == 0) { toff = fns[fi].code_off; break; }
+        if (toff < 0) { fprintf(stderr, "native-emit: undefined fn '%s'\n", cf[k].fn); free(cf); free(b.data); return false; }
+        ByteBuf_patch_u32_le(&b, cf[k].off, toff - (cf[k].off + 4));
+    }
+    free(cf);
+    bool ok = ne_write_pie_elf64(&b, 62, out_path); free(b.data); return ok;
+}
+
+// --- ARM32 (ARMv7 EABI5) Static ELF32 Emitter (with pure software signed div/mod!) ---
+static void ne_a32_imm(ByteBuf* b, int rd, int32_t v) {
+    uint32_t u = (uint32_t)v;
+    ByteBuf_u32_le(b, (int64_t)(0xE3000000u | (((u >> 12) & 0xFu) << 16) | ((uint32_t)rd << 12) | (u & 0xFFFu)));
+    if (u >> 16) ByteBuf_u32_le(b, (int64_t)(0xE3400000u | (((u >> 28) & 0xFu) << 16) | ((uint32_t)rd << 12) | ((u >> 16) & 0xFFFu)));
+}
+static void ne_a32_ld(ByteBuf* b, int rt, int vr) { ByteBuf_u32_le(b, (int64_t)(0xE59B0000u | ((uint32_t)rt << 12) | (((uint32_t)vr * 4u) & 0xFFFu))); }
+static void ne_a32_st(ByteBuf* b, int rt, int vr) { ByteBuf_u32_le(b, (int64_t)(0xE58B0000u | ((uint32_t)rt << 12) | (((uint32_t)vr * 4u) & 0xFFFu))); }
+
+static bool ne_emit_a32(NeFn* fns, int nf, char* out_path) {
+    ByteBuf b = ByteBuf_new(16384);
+    NeFix* cf = (NeFix*)calloc(2048, sizeof(NeFix)); int ncf = 0;
+    cf[ncf].off = b.len; strncpy(cf[ncf].fn, "main", 63); ncf++;
+    ByteBuf_u32_le(&b, 0xEB000000u);
+    ByteBuf_u32_le(&b, 0xE3A07001u); ByteBuf_u32_le(&b, 0xEF000000u); // sys_exit(r0)
+    int64_t sdiv_off = b.len;
+    static const uint32_t dv[36] = {
+        0xE92D4070u, 0xE3510000u, 0x0A00001Du, 0xE0204001u, 0xE1A05000u, 0xE3500000u,
+        0xAA000000u, 0xE2600000u, 0xE3510000u, 0xAA000000u, 0xE2611000u, 0xE3A02000u,
+        0xE3A03000u, 0xE3A06020u, 0xE1A03083u, 0xE1833FA0u, 0xE1A00080u, 0xE1A02082u,
+        0xE1530001u, 0x3A000001u, 0xE0433001u, 0xE2822001u, 0xE2566001u, 0x1AFFFFF5u,
+        0xE1A00002u, 0xE1A01003u, 0xE3540000u, 0xAA000000u, 0xE2600000u, 0xE3550000u,
+        0xAA000000u, 0xE2611000u, 0xE8BD8070u, 0xE3A00000u, 0xE3A01000u, 0xE8BD8070u
+    };
+    for (int q = 0; q < 36; q++) ByteBuf_u32_le(&b, (int64_t)dv[q]);
+
+    for (int fi = 0; fi < nf; fi++) {
+        NeFn* f = &fns[fi]; f->code_off = b.len;
+        int32_t fsz = ((f->nvr + 2) * 4 + 7) & ~7;
+        int64_t* lbl = (int64_t*)calloc((size_t)(f->nlbl + 4), sizeof(int64_t));
+        NeFix* bf = (NeFix*)calloc((size_t)(f->ni + 16), sizeof(NeFix)); int nbf = 0;
+        int64_t* ep_fix = (int64_t*)calloc((size_t)(f->ni + 4), sizeof(int64_t)); int nep = 0;
+        ByteBuf_u32_le(&b, 0xE92D4830u); // push {r4,r5,r11,lr}
+        ne_a32_imm(&b, 12, fsz); ByteBuf_u32_le(&b, 0xE04DD00Cu); // sub sp, sp, r12
+        ByteBuf_u32_le(&b, 0xE1A0B00Du); // mov r11, sp
+        for (int p = 0; p < f->np && p < 4; p++) ne_a32_st(&b, p, p);
+        int64_t loop_off = b.len;
+        int32_t args[4] = {0}; int na = 0;
+
+        for (size_t i = 0; i < f->ni; i++) {
+            SlIr* x = &f->ir[i]; if (x->op == IR_NOP) continue;
+            if (x->op == IR_LBL) { if (x->d >= 0 && x->d <= f->nlbl) lbl[x->d] = b.len; }
+            else if (x->op == IR_IMM) { ne_a32_imm(&b, 0, (int32_t)x->imm); ne_a32_st(&b, 0, x->d); }
+            else if (x->op == IR_MOV) { ne_a32_ld(&b, 0, x->a); ne_a32_st(&b, 0, x->d); }
+            else if (x->op == IR_NEG) { ne_a32_ld(&b, 0, x->a); ByteBuf_u32_le(&b, 0xE2600000u); ne_a32_st(&b, 0, x->d); }
+            else if (x->op == IR_NOT) { ne_a32_ld(&b, 0, x->a); ByteBuf_u32_le(&b, 0xE3500000u); ByteBuf_u32_le(&b, 0xE3A00000u); ByteBuf_u32_le(&b, 0x03A00001u); ne_a32_st(&b, 0, x->d); }
+            else if (x->op == IR_SHL && x->b < 0) {
+                ne_a32_ld(&b, 0, x->a); ByteBuf_u32_le(&b, (int64_t)(0xE1A00000u | (((uint32_t)x->ex & 31u) << 7))); ne_a32_st(&b, 0, x->d);
+            } else if (x->op >= IR_ADD && x->op <= IR_CMP) {
+                ne_a32_ld(&b, 0, x->a); ne_a32_ld(&b, 1, x->b);
+                if (x->op == IR_ADD) ByteBuf_u32_le(&b, 0xE0800001u);
+                else if (x->op == IR_SUB) ByteBuf_u32_le(&b, 0xE0400001u);
+                else if (x->op == IR_MUL) ByteBuf_u32_le(&b, 0xE0000190u);
+                else if (x->op == IR_DIV) ByteBuf_u32_le(&b, (int64_t)(0xEB000000u | ((uint32_t)((sdiv_off - b.len - 8) / 4) & 0xFFFFFFu)));
+                else if (x->op == IR_MOD) { ByteBuf_u32_le(&b, (int64_t)(0xEB000000u | ((uint32_t)((sdiv_off - b.len - 8) / 4) & 0xFFFFFFu))); ByteBuf_u32_le(&b, 0xE1A00001u); }
+                else if (x->op == IR_SHL) ByteBuf_u32_le(&b, 0xE1A00110u);
+                else if (x->op == IR_SHR) ByteBuf_u32_le(&b, 0xE1A00150u);
+                else if (x->op == IR_AND) ByteBuf_u32_le(&b, 0xE0000001u);
+                else if (x->op == IR_OR)  ByteBuf_u32_le(&b, 0xE1800001u);
+                else if (x->op == IR_XOR) ByteBuf_u32_le(&b, 0xE0200001u);
+                else {
+                    static const uint32_t cc[6] = { 0, 1, 11, 13, 12, 10 };
+                    ByteBuf_u32_le(&b, 0xE1500001u); ByteBuf_u32_le(&b, 0xE3A00000u);
+                    ByteBuf_u32_le(&b, (int64_t)((cc[x->ex % 6] << 28) | 0x03A00001u));
+                }
+                ne_a32_st(&b, 0, x->d);
+            } else if (x->op == IR_JMP) { bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ByteBuf_u32_le(&b, 0xEA000000u); }
+            else if (x->op == IR_BRZ) { ne_a32_ld(&b, 0, x->a); ByteBuf_u32_le(&b, 0xE3500000u); bf[nbf].off = b.len; bf[nbf].tgt = x->d; nbf++; ByteBuf_u32_le(&b, 0x0A000000u); }
+            else if (x->op == IR_ARG) { if (x->d >= 0 && x->d < 4) { args[x->d] = x->a; if (x->d + 1 > na) na = x->d + 1; } }
+            else if (x->op == IR_CALL || x->op == IR_TAIL) {
+                for (int k = 0; k < na && k < 4; k++) ne_a32_ld(&b, k, args[k]);
+                if (x->op == IR_TAIL && strcmp(x->fn, f->name) == 0 && na == f->np) {
+                    for (int k = 0; k < na && k < 4; k++) ne_a32_st(&b, k, k);
+                    ByteBuf_u32_le(&b, (int64_t)(0xEA000000u | ((uint32_t)((loop_off - b.len - 8) / 4) & 0xFFFFFFu)));
+                } else {
+                    cf[ncf].off = b.len; strncpy(cf[ncf].fn, x->fn, 63); ncf++; ByteBuf_u32_le(&b, 0xEB000000u);
+                    if (x->op == IR_TAIL) { ep_fix[nep++] = b.len; ByteBuf_u32_le(&b, 0xEA000000u); }
+                    else ne_a32_st(&b, 0, x->d);
+                }
+                na = 0;
+            } else if (x->op == IR_RET) { ne_a32_ld(&b, 0, x->a); ep_fix[nep++] = b.len; ByteBuf_u32_le(&b, 0xEA000000u); }
+        }
+        int64_t ep = b.len;
+        for (int k = 0; k < nep; k++) ByteBuf_patch_u32_le(&b, ep_fix[k], (int64_t)(0xEA000000u | ((uint32_t)((ep - ep_fix[k] - 8) / 4) & 0xFFFFFFu)));
+        ByteBuf_u32_le(&b, 0xE1A0D00Bu); ne_a32_imm(&b, 12, fsz); ByteBuf_u32_le(&b, 0xE08DD00Cu);
+        ByteBuf_u32_le(&b, 0xE8BD8830u);
+        for (int k = 0; k < nbf; k++) {
+            uint32_t orig = (uint32_t)ByteBuf_get_u32_le(&b, bf[k].off);
+            ByteBuf_patch_u32_le(&b, bf[k].off, (int64_t)((orig & 0xFF000000u) | ((uint32_t)((lbl[bf[k].tgt] - bf[k].off - 8) / 4) & 0xFFFFFFu)));
+        }
+        free(lbl); free(bf); free(ep_fix);
+    }
+    for (int k = 0; k < ncf; k++) {
+        int64_t toff = -1;
+        for (int fi = 0; fi < nf; fi++) if (strcmp(fns[fi].name, cf[k].fn) == 0) { toff = fns[fi].code_off; break; }
+        if (toff < 0) { fprintf(stderr, "native-emit: undefined fn '%s'\n", cf[k].fn); free(cf); free(b.data); return false; }
+        ByteBuf_patch_u32_le(&b, cf[k].off, (int64_t)(0xEB000000u | ((uint32_t)((toff - cf[k].off - 8) / 4) & 0xFFFFFFu)));
+    }
+    free(cf);
+    bool ok = ne_write_pie_elf32(&b, 40, 0x05000000u, out_path); free(b.data); return ok;
+}
+
+// Standalone zero-C compiler driver: .sdp -> Typed AST -> SSA Opt -> Native ELF!
+fn sdp_compile_no_c(src:char*, out_path:char*, arch:char*) -> int {
+    SlCtx c; memset(&c, 0, sizeof(c));
+    c.reg = sdp_region_new(1048576);
+    c.toks = (SlTok*)sdp_region_alloc(&c.reg, 32768 * sizeof(SlTok), 8);
+    c.nt = sl_lex(src, c.toks, 32768);
+    NeFn fns[128]; memset(fns, 0, sizeof(fns)); int nf = 0;
+    while (sl_pk(&c)->k != SL_EOF && nf < 128) {
+        if (!sl_eat(&c, "fn")) { c.pos++; continue; }
+        NeFn* f = &fns[nf]; strncpy(f->name, sl_pk(&c)->t, 63); c.pos++;
+        c.ns = 0; c.nvr = 0; c.nlbl = 0; c.ni = 0; c.ir = 0; c.icap = 0;
+        sl_eat(&c, "(");
+        while (!sl_is(&c, ")") && sl_pk(&c)->k != SL_EOF) {
+            char pn[64]; strncpy(pn, sl_pk(&c)->t, 63); c.pos++;
+            SlTy pt = STY_I64; if (sl_eat(&c, ":")) pt = sl_parse_ty(&c); sl_eat(&c, ",");
+            if (c.ns < 256) { SlSym* s = &c.syms[c.ns++]; strncpy(s->nm, pn, 63); s->ty = pt; s->mut = true; s->dep = 1; s->vr = c.nvr++; }
+        }
+        f->np = (int)c.ns;
+        sl_eat(&c, ")"); SlTy rt = STY_I64; if (sl_eat(&c, "->")) rt = sl_parse_ty(&c);
+        SlAst* body = sl_block(&c);
+        size_t save_ns = c.ns;
+        sl_check(&c, body, rt);
+        if (c.errs == 0) {
+            c.ns = save_ns; sl_lower(&c, body); sl_emit(&c, IR_RET, 0, 0, 0, 0, 0, 0);
+            sl_optimize(&c);
+            f->ir = c.ir; f->ni = c.ni; f->nvr = c.nvr; f->nlbl = c.nlbl; nf++;
+        } else free(c.ir);
+    }
+    bool ok = false;
+    if (c.errs == 0 && nf > 0) {
+        const char* ta = (arch && arch[0]) ? arch : "native";
+        if (!strcmp(ta, "native")) {
+#if defined(__aarch64__)
+            ta = "arm64";
+#elif defined(__arm__)
+            ta = "armv7";
+#else
+            ta = "x64";
+#endif
+        }
+        if (!strcmp(ta, "arm64") || !strcmp(ta, "aarch64")) ok = ne_emit_a64(fns, nf, out_path);
+        else if (!strcmp(ta, "armv7") || !strcmp(ta, "arm")) ok = ne_emit_a32(fns, nf, out_path);
+        else if (!strcmp(ta, "x64") || !strcmp(ta, "x86_64")) ok = ne_emit_x64(fns, nf, out_path);
+        else { int _ex = ne_dispatch_extra(fns, nf, (char*)ta, out_path); if (_ex == 0) ok = true; else if (_ex == 2) fprintf(stderr, "lang-build: unknown arch '%s'\n", ta); }
+        if (ok) printf("[no-c] built standalone ELF %s (%s, %d fn(s), zero clang/gcc/libc)\n", out_path, ta, nf);
+    }
+    for (int i = 0; i < nf; i++) free(fns[i].ir);
+    sdp_region_free(&c.reg);
+    return ok ? 0 : 1;
+}
+
+fn ne_selftest(void) -> int {
+    const char* prog =
+        "fn sum_tail(n:i64, acc:i64) -> i64 \x7b\n"
+        "  if n <= 0 \x7b return acc; \x7d\n"
+        "  return sum_tail(n - 1, acc + n);\n"
+        "\x7d\n"
+        "fn main() -> i64 \x7b\n"
+        "  let s:i64 = sum_tail(8, 0);\n"   // 36
+        "  let x:i64 = 3 * 2;\n"            // 6 (strength-reduced to shift!)
+        "  return s + x;\n"                 // 42!
+        "\x7d\n";
+    char bin[] = "./.sdp_noc_selftest";
+    if (sdp_compile_no_c((char*)prog, bin, "native") != 0) return 1;
+    char* av[] = { bin, 0 };
+    int rc = sdp_exec_argv(av, 0);
+    remove(bin);
+    if (rc != 42) { printf("[no-c] FAIL: expected exit=42, got %d\n", rc); return 1; }
+    printf("[no-c] selftest OK (tail-rec + strength-red -> native ELF exit=42, ZERO C/GCC/Clang!)\n");
+    return 0;
+}

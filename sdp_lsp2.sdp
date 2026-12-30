@@ -1,0 +1,39 @@
+// sdp_lsp2.sdp — Content-Length framed JSON-RPC 2.0 LSP server
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void lsp2_send(const char* body) {
+    printf("Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+    fflush(stdout);
+}
+
+fn sdp_lsp2_stdio(void) -> int {
+    char hdr[512];
+    while (1) {
+        size_t clen = 0;
+        bool got_hdr = false;
+        while (fgets(hdr, sizeof(hdr), stdin)) {
+            got_hdr = true;
+            if (strcmp(hdr, "\r\n") == 0 || strcmp(hdr, "\n") == 0) break;
+            if (strncasecmp(hdr, "Content-Length:", 15) == 0) {
+                long v = strtol(hdr + 15, 0, 10);
+                if (v > 0 && v <= 1048576) clen = (size_t)v;
+            }
+        }
+        if (!got_hdr || clen == 0) break;
+        char* body = (char*)malloc(clen + 1);
+        if (!body) break;
+        if (fread(body, 1, clen, stdin) != clen) { free(body); break; }
+        body[clen] = '\0';
+        if (strstr(body, "\"initialize\"")) {
+            lsp2_send("\x7b\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\x7b\"capabilities\":\x7b\"completionProvider\":\x7b\x7d,\"documentSymbolProvider\":true\x7d\x7d\x7d");
+        } else if (strstr(body, "\"textDocument/completion\"")) {
+            lsp2_send("\x7b\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[\x7b\"label\":\"fn\"\x7d,\x7b\"label\":\"let\"\x7d,\x7b\"label\":\"mut\"\x7d,\x7b\"label\":\"struct\"\x7d,\x7b\"label\":\"enum\"\x7d,\x7b\"label\":\"defer\"\x7d,\x7b\"label\":\"SdpRegion\"\x7d,\x7b\"label\":\"WsSignals\"\x7d]\x7d");
+        } else if (strstr(body, "\"shutdown\"") || strstr(body, "\"exit\"")) {
+            free(body); break;
+        }
+        free(body);
+    }
+    return 0;
+}

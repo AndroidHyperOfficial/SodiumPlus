@@ -1,0 +1,114 @@
+#include <strings.h>
+// sdp_os_all19.sdp — Fixed OS emitters + NEW LG webOS (.ipk bundle) & FreeDOS (.COM / MZ .EXE)
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+// 1. FreeDOS 16-bit real-mode .COM (0x0100) OR MZ .EXE (0x5A4D) with INT 21h print + exit
+fn os_emit_freedos(src_path:char*, out_path:char*) -> bool {
+    int64_t rv = 0; char msg[256]; msg[0] = '\0';
+    ox_extract_prog(src_path, &rv, msg, sizeof(msg));
+    if (!msg[0]) snprintf(msg, sizeof(msg), "SodiumPlus FreeDOS OK");
+    size_t sl = strlen(out_path);
+    bool want_exe = (sl > 4 && (strcasecmp(out_path + sl - 4, ".exe") == 0));
+
+    ByteBuf code = ByteBuf_new(1024);
+    // mov dx, imm16 (patched); mov ah, 09h; int 21h; mov al, rv; mov ah, 4Ch; int 21h
+    uint8_t stub[12] = { 0xBA,0x00,0x00, 0xB4,0x09, 0xCD,0x21, 0xB0,(uint8_t)(rv&0xFF), 0xB4,0x4C, 0xCD };
+    for (int i = 0; i < 11; i++) ByteBuf_u8(&code, stub[i]);
+    ByteBuf_u8(&code, 0xCD); ByteBuf_u8(&code, 0x21);
+    uint16_t msg_off = (uint16_t)((want_exe ? 0u : 0x0100u) + (uint32_t)code.len);
+    code.data[1] = (uint8_t)(msg_off & 0xFFu);
+    code.data[2] = (uint8_t)((msg_off >> 8) & 0xFFu);
+    for (size_t i = 0; msg[i]; i++) ByteBuf_u8(&code, (uint8_t)msg[i]);
+    ByteBuf_u8(&code, 13); ByteBuf_u8(&code, 10); ByteBuf_u8(&code, '$');
+
+    if (!want_exe) {
+        bool ok = sdp_write_file_atomic(out_path, code.data, (size_t)code.len, 0755);
+        free(code.data);
+        if (ok) printf("[freedos] wrote 16-bit .COM -> %s (%lld bytes)\n", out_path, (long long)code.len);
+        return ok;
+    }
+    // Real DOS MZ .EXE header (32 bytes, cparhdr=2, SS=0, SP=0x0400, CS:IP=0000:0000)
+    uint32_t tot = 32u + (uint32_t)code.len;
+    uint32_t pages = (tot + 511u) / 512u;
+    uint32_t last_pg = tot % 512u;
+    ByteBuf exe = ByteBuf_new((int64_t)tot + 16);
+    ByteBuf_u16_le(&exe, 0x5A4Du);     // "MZ"
+    ByteBuf_u16_le(&exe, last_pg);     // e_cblp
+    ByteBuf_u16_le(&exe, pages);       // e_cp
+    ByteBuf_u16_le(&exe, 0);           // e_crlc
+    ByteBuf_u16_le(&exe, 2);           // e_cparhdr (32 / 16)
+    ByteBuf_u16_le(&exe, 64);          // e_minalloc (1 KB stack)
+    ByteBuf_u16_le(&exe, 0xFFFF);      // e_maxalloc
+    ByteBuf_u16_le(&exe, 0);           // e_ss
+    ByteBuf_u16_le(&exe, 0x0400);      // e_sp
+    ByteBuf_u16_le(&exe, 0);           // e_csum
+    ByteBuf_u16_le(&exe, 0);           // e_ip
+    ByteBuf_u16_le(&exe, 0);           // e_cs
+    ByteBuf_u16_le(&exe, 32);          // e_lfarlc
+    ByteBuf_u16_le(&exe, 0);           // e_ovno
+    for (int i = 0; i < 4; i++) ByteBuf_u8(&exe, 0);
+    for (int64_t i = 0; i < code.len; i++) ByteBuf_u8(&exe, code.data[i]);
+    bool ok = sdp_write_file_atomic(out_path, exe.data, (size_t)exe.len, 0755);
+    free(code.data); free(exe.data);
+    if (ok) printf("[freedos] wrote 16-bit MZ .EXE -> %s (%u bytes)\n", out_path, tot);
+    return ok;
+}
+
+// 2. LG webOS TV App Bundle (valid appinfo.json + native ARM64/ARM32 ELF OR WASM web launcher!)
+fn os_emit_webos_bundle(src_path:char*, out_dir:char*, arch:char*) -> bool {
+    if (!src_path || !out_dir || !out_dir[0]) return false;
+    mkdir(out_dir, 0755);
+    bool is_wasm = (arch && (!strcmp(arch, "wasm32") || !strcmp(arch, "wasm") || !strcmp(arch, "web")));
+    char main_bin[512]; char appinfo_p[512]; char html_p[512];
+    snprintf(appinfo_p, sizeof(appinfo_p), "%s/appinfo.json", out_dir);
+
+    Result sr = file_read(src_path);
+    if (!sr.is_ok) return false;
+
+    if (is_wasm) {
+        snprintf(main_bin, sizeof(main_bin), "%s/app.wasm", out_dir);
+        snprintf(html_p, sizeof(html_p), "%s/index.html", out_dir);
+        int rc = sdp_compile_no_c(sr.value, main_bin, "wasm32");
+        free(sr.value);
+        if (rc != 0) return false;
+        const char* html =
+            "<!doctype html><html><head><meta charset=utf-8><title>SodiumPlus webOS</title>"
+            "<style>body\x7bmargin:0;background:#0f172a;color:#e2e8f0;font-family:sans-serif;display:grid;place-items:center;height:100vh\x7d</style>"
+            "</head><body><h1 id=out>Loading WebSod/WASM...</h1>"
+            "<script>fetch('app.wasm').then(r=>r.arrayBuffer()).then(b=>WebAssembly.instantiate(b))"
+            ".then(m=>\x7bout.textContent='Result: '+m.instance.exports.main();\x7d)</script></body></html>\n";
+        sdp_write_file_atomic(html_p, (uint8_t*)html, strlen(html), 0644);
+        const char* info =
+            "\x7b\n  \"id\": \"com.sodiumplus.webosapp\",\n  \"version\": \"1.0.0\",\n"
+            "  \"vendor\": \"SodiumPlus\",\n  \"type\": \"web\",\n  \"main\": \"index.html\",\n"
+            "  \"title\": \"SodiumPlus App\",\n  \"icon\": \"icon.png\",\n  \"resolution\": \"1920x1080\"\n\x7d\n";
+        sdp_write_file_atomic(appinfo_p, (uint8_t*)info, strlen(info), 0644);
+    } else {
+        const char* ta = (arch && (!strcmp(arch,"armv7")||!strcmp(arch,"arm"))) ? "armv7" : "arm64";
+        snprintf(main_bin, sizeof(main_bin), "%s/sdp_webos_app", out_dir);
+        int rc = sdp_compile_no_c(sr.value, main_bin, (char*)ta);
+        free(sr.value);
+        if (rc != 0) return false;
+        const char* info =
+            "\x7b\n  \"id\": \"com.sodiumplus.webosnative\",\n  \"version\": \"1.0.0\",\n"
+            "  \"vendor\": \"SodiumPlus\",\n  \"type\": \"native\",\n  \"main\": \"sdp_webos_app\",\n"
+            "  \"title\": \"SodiumPlus Native\",\n  \"icon\": \"icon.png\",\n  \"resolution\": \"1920x1080\"\n\x7d\n";
+        sdp_write_file_atomic(appinfo_p, (uint8_t*)info, strlen(info), 0644);
+    }
+    printf("[webos] created LG webOS bundle in %s/ (package with: ares-package --no-minify %s)\n", out_dir, out_dir);
+    return true;
+}
+
+// 3. Dispatch helper for new OSes + honest status for OpenBSD/Haiku/iOS
+fn os_dispatch_all19(src_path:char*, out_path:char*, os_name:char*, arch:char*) -> int {
+    if (!strcmp(os_name, "freedos")) return os_emit_freedos(src_path, out_path) ? 0 : 1;
+    if (!strcmp(os_name, "webos") || !strcmp(os_name, "lgwebos")) return os_emit_webos_bundle(src_path, out_path, arch) ? 0 : 1;
+    if (!strcmp(os_name, "ios")) return ost_emit_macho64(src_path, out_path, "arm64") ? 0 : 1;
+    if (!strcmp(os_name, "openbsd")) printf("[os-note] OpenBSD 7.x enforces syscall origin checks; static stubs run best on OpenBSD <=7.3 or via dynamic libc.\n");
+    return 2; // fall through to existing fb_compile_full / ost_compile_target
+}

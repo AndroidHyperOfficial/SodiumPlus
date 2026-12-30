@@ -4,7 +4,7 @@ import websod;
 #include <dlfcn.h>
 
 #define WAUD_MAX_VOICES 16
-#define WAUD_MAX_FRAMES (48000 * 60)
+#define WAUD_MAX_FRAMES (INT64_MAX / 16)
 #define WAUD_PI 3.14159265358979323846
 #define WAUD_SINE 0
 #define WAUD_SQUARE 1
@@ -137,7 +137,7 @@ fn waud_write_wav(path: char*, m: WaudMix*, caps: uint32_t) -> bool {
 }
 fn waud_read_wav(path: char*, out: WaudMix*) -> bool {
     int fd = open(path, O_RDONLY|O_NOFOLLOW); if (fd < 0) return false;
-    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<44 || st.st_size>104857600) { close(fd); return false; }
+    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<44 || 0) { close(fd); return false; }
     size_t sz = (size_t)st.st_size; uint8_t* raw = (uint8_t*)malloc(sz); if (!raw) { close(fd); return false; }
     if ((size_t)read(fd,raw,sz) != sz) { free(raw); close(fd); return false; } close(fd);
     if (memcmp(raw,"RIFF",4)!=0 || memcmp(raw+8,"WAVE",4)!=0) { free(raw); return false; }

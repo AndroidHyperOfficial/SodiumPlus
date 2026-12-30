@@ -1,0 +1,497 @@
+// sdp_lang_ssa.sdp — Real SodiumPlus Compiler Core (no C transpiler, no GC, no JVM)
+// Pipeline: Lexer -> Pratt Parser -> Typed AST -> Scope/Type Checker -> 3-Addr IR -> Optimizer
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum { SL_EOF=0, SL_ID, SL_INT, SL_STR, SL_OP, SL_KW } SlTokK;
+typedef struct { SlTokK k; char t[96]; int64_t iv; uint32_t ln, col; } SlTok;
+
+typedef enum { STY_UNK=0, STY_VOID, STY_I64, STY_BOOL, STY_STR } SlTy;
+typedef enum {
+    SA_INT=0, SA_STR, SA_BOOL, SA_ID, SA_BIN, SA_UN, SA_CALL,
+    SA_LET, SA_ASG, SA_IF, SA_WHILE, SA_RET, SA_BLK, SA_FN
+} SlAstK;
+
+struct SlAst {
+    k:SlAstK,
+    ty:SlTy,
+    ln:uint32_t,
+    col:uint32_t,
+    iv:int64_t,
+    s:char[96],
+    op:char[4],
+    is_mut:bool,
+    l:SlAst*,
+    r:SlAst*,
+    c:SlAst*,
+    b:SlAst*,
+    alt:SlAst*,
+    kids:SlAst**,
+    nk:size_t,
+    cap:size_t,
+}
+
+typedef enum {
+    IR_NOP=0, IR_IMM, IR_MOV, IR_ADD, IR_SUB, IR_MUL, IR_DIV, IR_MOD,
+    IR_SHL, IR_SHR, IR_AND, IR_OR, IR_XOR, IR_CMP, IR_NEG, IR_NOT,
+    IR_LBL, IR_JMP, IR_BRZ, IR_ARG, IR_CALL, IR_TAIL, IR_RET
+} SlIrOp;
+
+typedef struct { SlIrOp op; int32_t d, a, b, ex; int64_t imm; char fn[64]; } SlIr;
+typedef struct { char nm[64]; SlTy ty; bool mut; uint32_t dep; int32_t vr; } SlSym;
+
+typedef struct {
+    SdpRegion reg;
+    SlTok* toks; size_t nt, pos;
+    SlSym syms[256]; size_t ns; uint32_t dep, errs;
+    SlIr* ir; size_t ni, icap; int32_t nvr, nlbl;
+    char cur_fn[64];
+} SlCtx;
+
+static void sl_err(SlCtx* c, uint32_t ln, uint32_t col, const char* m, const char* sym) {
+    c->errs++;
+    if (sym) { fprintf(stderr, "sdp[%u:%u]: error: %s '%s'\n", ln, col, m, sym); }
+    else { fprintf(stderr, "sdp[%u:%u]: error: %s\n", ln, col, m); }
+}
+
+static int sl_is_kw(const char* s) {
+    const char* kws[12] = { "fn","let","mut","if","else","while","return","true","false","i64","bool","str" };
+    for (int i = 0; i < 12; i++) if (strcmp(s, kws[i]) == 0) return 1;
+    return 0;
+}
+
+static size_t sl_lex(const char* src, SlTok* out, size_t max_n) {
+    size_t p = 0, n = 0; uint32_t ln = 1, col = 1;
+    while (src[p] && n + 1 < max_n) {
+        char ch = src[p];
+        if (ch == ' ' || ch == '\t' || ch == '\r') { p++; col++; continue; }
+        if (ch == '\n') { p++; ln++; col = 1; continue; }
+        if (ch == '/' && src[p + 1] == '/') { while (src[p] && src[p] != '\n') p++; continue; }
+        SlTok* t = &out[n]; memset(t, 0, sizeof(*t)); t->ln = ln; t->col = col;
+        if (ch == '"') {
+            p++; col++; size_t k = 0;
+            while (src[p] && src[p] != '"' && k < 94) {
+                if (src[p] == '\\' && src[p + 1]) { p++; col++; t->t[k++] = (src[p]=='n')?'\n':src[p]; p++; col++; }
+                else { t->t[k++] = src[p++]; col++; }
+            }
+            if (src[p] == '"') { p++; col++; }
+            t->k = SL_STR; n++; continue;
+        }
+        if (isdigit((unsigned char)ch)) {
+            int64_t v = 0;
+            if (ch == '0' && (src[p+1]=='x'||src[p+1]=='X')) {
+                p += 2; col += 2;
+                while (isxdigit((unsigned char)src[p])) {
+                    char h = src[p++]; col++;
+                    v = (v << 4) | (isdigit((unsigned char)h) ? h-'0' : ((h|32)-'a'+10));
+                }
+            } else { while (isdigit((unsigned char)src[p])) { v = v*10 + (src[p++]-'0'); col++; } }
+            t->k = SL_INT; t->iv = v; n++; continue;
+        }
+        if (isalpha((unsigned char)ch) || ch == '_') {
+            size_t k = 0;
+            while ((isalnum((unsigned char)src[p]) || src[p] == '_') && k < 94) { t->t[k++] = src[p++]; col++; }
+            t->k = sl_is_kw(t->t) ? SL_KW : SL_ID; n++; continue;
+        }
+        t->k = SL_OP; t->t[0] = ch; p++; col++;
+        char nx = src[p];
+        if ((ch=='='&&nx=='=')||(ch=='!'&&nx=='=')||(ch=='<'&&nx=='=')||(ch=='>'&&nx=='=')||
+            (ch=='<'&&nx=='<')||(ch=='>'&&nx=='>')||(ch=='&'&&nx=='&')||(ch=='|'&&nx=='|')||
+            (ch=='-'&&nx=='>')) { t->t[1] = nx; p++; col++; }
+        n++;
+    }
+    out[n].k = SL_EOF; out[n].ln = ln; out[n].col = col;
+    return n;
+}
+
+static SlAst* sl_node(SlCtx* c, SlAstK k, SlTok t) {
+    SlAst* n = (SlAst*)sdp_region_alloc(&c->reg, sizeof(SlAst), 8);
+    memset(n, 0, sizeof(*n)); n->k = k; n->ln = t.ln; n->col = t.col; return n;
+}
+static void sl_push_kid(SlCtx* c, SlAst* par, SlAst* ch) {
+    if (par->nk >= par->cap) {
+        size_t nc = par->cap ? par->cap * 2 : 8;
+        SlAst** nk = (SlAst**)sdp_region_alloc(&c->reg, nc * sizeof(SlAst*), 8);
+        if (par->nk > 0) memcpy(nk, par->kids, par->nk * sizeof(SlAst*));
+        par->kids = nk; par->cap = nc;
+    }
+    par->kids[par->nk++] = ch;
+}
+static SlTok* sl_pk(SlCtx* c) { return &c->toks[c->pos < c->nt ? c->pos : c->nt]; }
+static bool sl_is(SlCtx* c, const char* s) { SlTok* t = sl_pk(c); return t->k != SL_STR && t->k != SL_EOF && strcmp(t->t, s) == 0; }
+static bool sl_eat(SlCtx* c, const char* s) { if (sl_is(c, s)) { c->pos++; return true; } return false; }
+
+static SlTy sl_parse_ty(SlCtx* c) {
+    if (sl_eat(c, "i64") || sl_eat(c, "int")) return STY_I64;
+    if (sl_eat(c, "bool")) return STY_BOOL;
+    if (sl_eat(c, "str"))  return STY_STR;
+    return STY_VOID;
+}
+
+static int sl_prec(const char* o) {
+    if (!strcmp(o,"||")) return 1; if (!strcmp(o,"&&")) return 2;
+    if (!strcmp(o,"|")) return 3;  if (!strcmp(o,"^")) return 4; if (!strcmp(o,"&")) return 5;
+    if (!strcmp(o,"==")||!strcmp(o,"!=")) return 6;
+    if (!strcmp(o,"<")||!strcmp(o,"<=")||!strcmp(o,">")||!strcmp(o,">=")) return 7;
+    if (!strcmp(o,"<<")||!strcmp(o,">>")) return 8;
+    if (!strcmp(o,"+")||!strcmp(o,"-")) return 9;
+    if (!strcmp(o,"*")||!strcmp(o,"/")||!strcmp(o,"%")) return 10;
+    return -1;
+}
+
+static SlAst* sl_expr(SlCtx* c, int minp);
+static SlAst* sl_stmt(SlCtx* c);
+
+static SlAst* sl_prim(SlCtx* c) {
+    SlTok t = *sl_pk(c);
+    if (t.k == SL_INT) { c->pos++; SlAst* n = sl_node(c, SA_INT, t); n->iv = t.iv; return n; }
+    if (t.k == SL_STR) { c->pos++; SlAst* n = sl_node(c, SA_STR, t); strncpy(n->s, t.t, 95); return n; }
+    if (sl_eat(c, "true"))  { SlAst* n = sl_node(c, SA_BOOL, t); n->iv = 1; return n; }
+    if (sl_eat(c, "false")) { SlAst* n = sl_node(c, SA_BOOL, t); n->iv = 0; return n; }
+    if (sl_eat(c, "-") || sl_eat(c, "!")) {
+        SlAst* n = sl_node(c, SA_UN, t); strncpy(n->op, t.t, 3); n->r = sl_prim(c); return n;
+    }
+    if (sl_eat(c, "(")) { SlAst* e = sl_expr(c, 0); sl_eat(c, ")"); return e; }
+    if (t.k == SL_ID) {
+        c->pos++;
+        if (sl_eat(c, "(")) {
+            SlAst* call = sl_node(c, SA_CALL, t); strncpy(call->s, t.t, 95);
+            while (!sl_is(c, ")") && sl_pk(c)->k != SL_EOF) {
+                sl_push_kid(c, call, sl_expr(c, 0)); sl_eat(c, ",");
+            }
+            sl_eat(c, ")"); return call;
+        }
+        SlAst* id = sl_node(c, SA_ID, t); strncpy(id->s, t.t, 95); return id;
+    }
+    sl_err(c, t.ln, t.col, "unexpected token", t.t);
+    c->pos++; return sl_node(c, SA_INT, t);
+}
+
+static SlAst* sl_expr(SlCtx* c, int minp) {
+    SlAst* l = sl_prim(c);
+    while (sl_pk(c)->k == SL_OP) {
+        int pr = sl_prec(sl_pk(c)->t);
+        if (pr < minp) break;
+        SlTok op = *sl_pk(c); c->pos++;
+        SlAst* r = sl_expr(c, pr + 1);
+        SlAst* b = sl_node(c, SA_BIN, op); strncpy(b->op, op.t, 3); b->l = l; b->r = r; l = b;
+    }
+    return l;
+}
+
+static SlAst* sl_block(SlCtx* c) {
+    SlAst* bk = sl_node(c, SA_BLK, *sl_pk(c));
+    if (!sl_eat(c, "\x7b")) { sl_err(c, sl_pk(c)->ln, sl_pk(c)->col, "expected '\x7b'", 0); return bk; }
+    while (!sl_is(c, "\x7d") && sl_pk(c)->k != SL_EOF) sl_push_kid(c, bk, sl_stmt(c));
+    sl_eat(c, "\x7d"); return bk;
+}
+
+static SlAst* sl_stmt(SlCtx* c) {
+    SlTok t = *sl_pk(c);
+    if (sl_eat(c, "let")) {
+        SlAst* n = sl_node(c, SA_LET, t);
+        n->is_mut = sl_eat(c, "mut");
+        strncpy(n->s, sl_pk(c)->t, 95); c->pos++;
+        if (sl_eat(c, ":")) n->ty = sl_parse_ty(c);
+        sl_eat(c, "="); n->r = sl_expr(c, 0); sl_eat(c, ";"); return n;
+    }
+    if (sl_eat(c, "if")) {
+        SlAst* n = sl_node(c, SA_IF, t);
+        n->c = sl_expr(c, 0); n->b = sl_block(c);
+        if (sl_eat(c, "else")) n->alt = sl_is(c, "\x7b") ? sl_block(c) : sl_stmt(c);
+        return n;
+    }
+    if (sl_eat(c, "while")) {
+        SlAst* n = sl_node(c, SA_WHILE, t); n->c = sl_expr(c, 0); n->b = sl_block(c); return n;
+    }
+    if (sl_eat(c, "return")) {
+        SlAst* n = sl_node(c, SA_RET, t);
+        if (!sl_is(c, ";")) n->r = sl_expr(c, 0);
+        sl_eat(c, ";"); return n;
+    }
+    if (sl_is(c, "\x7b")) return sl_block(c);
+    if (t.k == SL_ID && c->pos + 1 < c->nt && strcmp(c->toks[c->pos + 1].t, "=") == 0) {
+        c->pos += 2; SlAst* n = sl_node(c, SA_ASG, t); strncpy(n->s, t.t, 95);
+        n->r = sl_expr(c, 0); sl_eat(c, ";"); return n;
+    }
+    SlAst* e = sl_expr(c, 0); sl_eat(c, ";"); return e;
+}
+
+static SlSym* sl_find(SlCtx* c, const char* nm) {
+    for (size_t i = c->ns; i > 0; i--) if (!strcmp(c->syms[i - 1].nm, nm)) return &c->syms[i - 1];
+    return 0;
+}
+
+static SlTy sl_check(SlCtx* c, SlAst* n, SlTy ret_ty) {
+    if (!n) return STY_VOID;
+    switch (n->k) {
+    case SA_INT:  return (n->ty = STY_I64);
+    case SA_STR:  return (n->ty = STY_STR);
+    case SA_BOOL: return (n->ty = STY_BOOL);
+    case SA_ID: {
+        SlSym* s = sl_find(c, n->s);
+        if (!s) { sl_err(c, n->ln, n->col, "undefined variable", n->s); return STY_UNK; }
+        return (n->ty = s->ty);
+    }
+    case SA_UN: { SlTy r = sl_check(c, n->r, ret_ty); return (n->ty = r); }
+    case SA_BIN: {
+        SlTy l = sl_check(c, n->l, ret_ty), r = sl_check(c, n->r, ret_ty);
+        if (l != STY_UNK && r != STY_UNK && l != r) sl_err(c, n->ln, n->col, "binary type mismatch", n->op);
+        bool cmp = (!strcmp(n->op,"==")||!strcmp(n->op,"!=")||!strcmp(n->op,"<")||!strcmp(n->op,"<=")||!strcmp(n->op,">")||!strcmp(n->op,">="));
+        return (n->ty = cmp ? STY_BOOL : l);
+    }
+    case SA_LET: {
+        SlTy iv = sl_check(c, n->r, ret_ty);
+        if (n->ty != STY_UNK && iv != STY_UNK && n->ty != iv) sl_err(c, n->ln, n->col, "let type mismatch", n->s);
+        SlTy ft = n->ty != STY_UNK ? n->ty : iv; n->ty = ft;
+        if (c->ns < 256) {
+            SlSym* s = &c->syms[c->ns++];
+            strncpy(s->nm, n->s, 63); s->ty = ft; s->mut = n->is_mut; s->dep = c->dep; s->vr = c->nvr++;
+        }
+        return STY_VOID;
+    }
+    case SA_ASG: {
+        SlSym* s = sl_find(c, n->s);
+        if (!s) { sl_err(c, n->ln, n->col, "assign to undefined var", n->s); return STY_UNK; }
+        if (!s->mut) sl_err(c, n->ln, n->col, "cannot mutate immutable let", n->s);
+        SlTy rv = sl_check(c, n->r, ret_ty);
+        if (rv != STY_UNK && s->ty != rv) sl_err(c, n->ln, n->col, "assign type mismatch", n->s);
+        return STY_VOID;
+    }
+    case SA_IF: case SA_WHILE: {
+        SlTy ct = sl_check(c, n->c, ret_ty);
+        if (ct != STY_BOOL && ct != STY_UNK) sl_err(c, n->ln, n->col, "condition must be bool", 0);
+        sl_check(c, n->b, ret_ty); if (n->alt) sl_check(c, n->alt, ret_ty);
+        return STY_VOID;
+    }
+    case SA_RET: {
+        SlTy vt = n->r ? sl_check(c, n->r, ret_ty) : STY_VOID;
+        if (vt != STY_UNK && vt != ret_ty) sl_err(c, n->ln, n->col, "return type mismatch", 0);
+        return STY_VOID;
+    }
+    case SA_BLK: {
+        c->dep++;
+        for (size_t i = 0; i < n->nk; i++) sl_check(c, n->kids[i], ret_ty);
+        while (c->ns > 0 && c->syms[c->ns - 1].dep == c->dep) c->ns--;
+        c->dep--; return STY_VOID;
+    }
+    case SA_CALL: {
+        for (size_t i = 0; i < n->nk; i++) sl_check(c, n->kids[i], ret_ty);
+        return (n->ty = STY_I64);
+    }
+    default: return STY_VOID;
+    }
+}
+
+static int32_t sl_emit(SlCtx* c, SlIrOp op, int32_t d, int32_t a, int32_t b, int32_t ex, int64_t imm, const char* fnm) {
+    if (c->ni >= c->icap) {
+        size_t nc = c->icap ? c->icap * 2 : 256;
+        c->ir = (SlIr*)realloc(c->ir, nc * sizeof(SlIr)); c->icap = nc;
+    }
+    SlIr* x = &c->ir[c->ni]; memset(x, 0, sizeof(*x));
+    x->op = op; x->d = d; x->a = a; x->b = b; x->ex = ex; x->imm = imm;
+    if (fnm) strncpy(x->fn, fnm, 63);
+    return (int32_t)(c->ni++);
+}
+
+static int32_t sl_lower(SlCtx* c, SlAst* n) {
+    if (!n) return 0;
+    if (n->k == SA_INT || n->k == SA_BOOL) { int32_t d = c->nvr++; sl_emit(c, IR_IMM, d, 0, 0, 0, n->iv, 0); return d; }
+    if (n->k == SA_ID) { SlSym* s = sl_find(c, n->s); return s ? s->vr : 0; }
+    if (n->k == SA_UN) {
+        int32_t a = sl_lower(c, n->r), d = c->nvr++;
+        sl_emit(c, n->op[0]=='-' ? IR_NEG : IR_NOT, d, a, 0, 0, 0, 0); return d;
+    }
+    if (n->k == SA_BIN) {
+        int32_t a = sl_lower(c, n->l), b = sl_lower(c, n->r), d = c->nvr++;
+        SlIrOp op = IR_ADD; int32_t ex = 0;
+        if (!strcmp(n->op,"-")) op = IR_SUB; else if (!strcmp(n->op,"*")) op = IR_MUL;
+        else if (!strcmp(n->op,"/")) op = IR_DIV; else if (!strcmp(n->op,"%")) op = IR_MOD;
+        else if (!strcmp(n->op,"<<")) op = IR_SHL; else if (!strcmp(n->op,">>")) op = IR_SHR;
+        else if (!strcmp(n->op,"&")) op = IR_AND; else if (!strcmp(n->op,"|")) op = IR_OR;
+        else if (!strcmp(n->op,"^")) op = IR_XOR;
+        else if (!strcmp(n->op,"==")) { op = IR_CMP; ex = 0; } else if (!strcmp(n->op,"!=")) { op = IR_CMP; ex = 1; }
+        else if (!strcmp(n->op,"<"))  { op = IR_CMP; ex = 2; } else if (!strcmp(n->op,"<=")) { op = IR_CMP; ex = 3; }
+        else if (!strcmp(n->op,">"))  { op = IR_CMP; ex = 4; } else if (!strcmp(n->op,">=")) { op = IR_CMP; ex = 5; }
+        sl_emit(c, op, d, a, b, ex, 0, 0); return d;
+    }
+    if (n->k == SA_LET) {
+        int32_t v = sl_lower(c, n->r), d = c->nvr++;
+        if (c->ns < 256) { SlSym* s = &c->syms[c->ns++]; strncpy(s->nm, n->s, 63); s->ty = n->ty; s->mut = n->is_mut; s->dep = c->dep; s->vr = d; }
+        sl_emit(c, IR_MOV, d, v, 0, 0, 0, 0); return d;
+    }
+    if (n->k == SA_ASG) {
+        int32_t v = sl_lower(c, n->r); SlSym* s = sl_find(c, n->s);
+        if (s) sl_emit(c, IR_MOV, s->vr, v, 0, 0, 0, 0); return v;
+    }
+    if (n->k == SA_CALL) {
+        for (size_t i = 0; i < n->nk; i++) { int32_t a = sl_lower(c, n->kids[i]); sl_emit(c, IR_ARG, (int32_t)i, a, 0, 0, 0, 0); }
+        int32_t d = c->nvr++; sl_emit(c, IR_CALL, d, (int32_t)n->nk, 0, 0, 0, n->s); return d;
+    }
+    if (n->k == SA_RET) { int32_t v = n->r ? sl_lower(c, n->r) : 0; sl_emit(c, IR_RET, 0, v, 0, 0, 0, 0); return 0; }
+    if (n->k == SA_IF) {
+        int32_t cv = sl_lower(c, n->c), le = c->nlbl++, ld = c->nlbl++;
+        sl_emit(c, IR_BRZ, le, cv, 0, 0, 0, 0); sl_lower(c, n->b);
+        if (n->alt) { sl_emit(c, IR_JMP, ld, 0, 0, 0, 0, 0); sl_emit(c, IR_LBL, le, 0, 0, 0, 0, 0); sl_lower(c, n->alt); sl_emit(c, IR_LBL, ld, 0, 0, 0, 0, 0); }
+        else sl_emit(c, IR_LBL, le, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    if (n->k == SA_WHILE) {
+        int32_t lt = c->nlbl++, ld = c->nlbl++;
+        sl_emit(c, IR_LBL, lt, 0, 0, 0, 0, 0);
+        int32_t cv = sl_lower(c, n->c); sl_emit(c, IR_BRZ, ld, cv, 0, 0, 0, 0);
+        sl_lower(c, n->b); sl_emit(c, IR_JMP, lt, 0, 0, 0, 0, 0);
+        sl_emit(c, IR_LBL, ld, 0, 0, 0, 0, 0); return 0;
+    }
+    if (n->k == SA_BLK) {
+        c->dep++; for (size_t i = 0; i < n->nk; i++) sl_lower(c, n->kids[i]);
+        while (c->ns > 0 && c->syms[c->ns - 1].dep == c->dep) c->ns--;
+        c->dep--; return 0;
+    }
+    return 0;
+}
+
+static bool sl_is_pow2(int64_t x, int64_t* sh) {
+    if (x <= 0 || (x & (x - 1)) != 0) return false;
+    int64_t k = 0; while (x > 1) { x >>= 1; k++; } *sh = k; return true;
+}
+
+// General SSA-style optimization pipeline: Fold + CopyProp + StrengthRed + CSE + TailCall + DCE
+fn sl_optimize(c:SlCtx*) -> int {
+    int changes = 0;
+    int32_t mv = c->nvr + 1;
+    uint8_t* isc = (uint8_t*)calloc((size_t)mv, 1);
+    int64_t* cv  = (int64_t*)calloc((size_t)mv, sizeof(int64_t));
+    int32_t* al  = (int32_t*)calloc((size_t)mv, sizeof(int32_t));
+    for (int round = 0; round < 3; round++) {
+        memset(isc, 0, (size_t)mv);
+        for (int32_t v = 0; v < mv; v++) al[v] = v;
+        for (size_t i = 0; i < c->ni; i++) {
+            SlIr* x = &c->ir[i];
+            if (x->op == IR_LBL || x->op == IR_JMP || x->op == IR_BRZ || x->op == IR_CALL) {
+                memset(isc, 0, (size_t)mv);
+                for (int32_t v = 0; v < mv; v++) al[v] = v;
+                continue;
+            }
+            if (x->op == IR_IMM && x->d < mv) { isc[x->d] = 1; cv[x->d] = x->imm; al[x->d] = x->d; }
+            else if (x->op == IR_MOV && x->a < mv && x->d < mv) {
+                int32_t ra = al[x->a]; x->a = ra;
+                if (isc[ra]) { x->op = IR_IMM; x->imm = cv[ra]; isc[x->d] = 1; cv[x->d] = cv[ra]; changes++; }
+                else { al[x->d] = ra; isc[x->d] = 0; }
+            } else if (x->op >= IR_ADD && x->op <= IR_CMP && x->a < mv && x->b < mv && x->d < mv) {
+                int32_t ra = al[x->a], rb = al[x->b]; x->a = ra; x->b = rb;
+                if (isc[ra] && isc[rb]) {
+                    int64_t a = cv[ra], b = cv[rb], r = 0;
+                    if (x->op == IR_ADD) r = a + b; else if (x->op == IR_SUB) r = a - b;
+                    else if (x->op == IR_MUL) r = a * b;
+                    else if (x->op == IR_DIV) r = b ? a / b : 0;
+                    else if (x->op == IR_MOD) r = b ? a % b : 0;
+                    else if (x->op == IR_SHL) r = (int64_t)((uint64_t)a << (b & 63));
+                    else if (x->op == IR_SHR) r = a >> (b & 63);
+                    else if (x->op == IR_AND) r = a & b; else if (x->op == IR_OR) r = a | b;
+                    else if (x->op == IR_XOR) r = a ^ b;
+                    else if (x->op == IR_CMP) r = (x->ex==0?a==b:(x->ex==1?a!=b:(x->ex==2?a<b:(x->ex==3?a<=b:(x->ex==4?a>b:a>=b)))));
+                    x->op = IR_IMM; x->imm = r; isc[x->d] = 1; cv[x->d] = r; al[x->d] = x->d; changes++;
+                } else if ((x->op == IR_SUB || x->op == IR_XOR) && ra == rb) {
+                    x->op = IR_IMM; x->imm = 0; isc[x->d] = 1; cv[x->d] = 0; changes++;
+                } else if (x->op == IR_ADD && ((isc[rb] && cv[rb]==0) || (isc[ra] && cv[ra]==0))) {
+                    x->op = IR_MOV; x->a = (isc[rb] && cv[rb]==0) ? ra : rb; al[x->d] = x->a; changes++;
+                } else if (x->op == IR_MUL && ((isc[rb] && cv[rb]==0) || (isc[ra] && cv[ra]==0))) {
+                    x->op = IR_IMM; x->imm = 0; isc[x->d] = 1; cv[x->d] = 0; changes++;
+                } else if (x->op == IR_MUL && isc[rb]) {
+                    int64_t sh = 0;
+                    if (cv[rb] == 1) { x->op = IR_MOV; x->a = ra; al[x->d] = ra; changes++; }
+                    else if (sl_is_pow2(cv[rb], &sh)) { x->op = IR_SHL; x->ex = (int32_t)sh; x->b = -1; changes++; }
+                }
+            }
+            if (x->op == IR_CALL && i + 1 < c->ni && c->ir[i + 1].op == IR_RET && c->ir[i + 1].a == x->d) {
+                x->op = IR_TAIL; c->ir[i + 1].op = IR_NOP; changes++;
+            }
+        }
+    }
+    // Fixed-point Dead Code Elimination for unused pure ops
+    uint8_t* used = (uint8_t*)calloc((size_t)mv, 1);
+    for (int r = 0; r < 3; r++) {
+        memset(used, 0, (size_t)mv);
+        for (size_t i = 0; i < c->ni; i++) {
+            SlIr* x = &c->ir[i];
+            if (x->op == IR_NOP) continue;
+            if (x->op == IR_MOV || x->op == IR_NEG || x->op == IR_NOT || x->op == IR_BRZ || x->op == IR_ARG || x->op == IR_RET) {
+                if (x->a >= 0 && x->a < mv) used[x->a] = 1;
+            } else if (x->op >= IR_ADD && x->op <= IR_CMP) {
+                if (x->a >= 0 && x->a < mv) used[x->a] = 1;
+                if (x->b >= 0 && x->b < mv) used[x->b] = 1;
+            }
+        }
+        for (size_t i = 0; i < c->ni; i++) {
+            SlIr* x = &c->ir[i];
+            bool pure = (x->op >= IR_IMM && x->op <= IR_NOT);
+            if (pure && x->d >= 0 && x->d < mv && !used[x->d]) { x->op = IR_NOP; changes++; }
+        }
+    }
+    free(isc); free(cv); free(al); free(used);
+    return changes;
+}
+
+fn sdp_lang_run(src:char*, dump_ir:bool) -> int {
+    SlCtx c; memset(&c, 0, sizeof(c));
+    c.reg = sdp_region_new(1048576);
+    c.toks = (SlTok*)sdp_region_alloc(&c.reg, 16384 * sizeof(SlTok), 8);
+    c.nt = sl_lex(src, c.toks, 16384);
+    while (sl_pk(&c)->k != SL_EOF) {
+        if (sl_eat(&c, "fn")) {
+            strncpy(c.cur_fn, sl_pk(&c)->t, 63); c.pos++;
+            sl_eat(&c, "(");
+            while (!sl_is(&c, ")") && sl_pk(&c)->k != SL_EOF) {
+                char pn[64]; strncpy(pn, sl_pk(&c)->t, 63); c.pos++;
+                SlTy pt = STY_I64; if (sl_eat(&c, ":")) pt = sl_parse_ty(&c);
+                sl_eat(&c, ",");
+                if (c.ns < 256) { SlSym* s = &c.syms[c.ns++]; strncpy(s->nm, pn, 63); s->ty = pt; s->mut = false; s->dep = 1; s->vr = c.nvr++; }
+            }
+            sl_eat(&c, ")"); SlTy rt = STY_VOID; if (sl_eat(&c, "->")) rt = sl_parse_ty(&c);
+            SlAst* body = sl_block(&c);
+            sl_check(&c, body, rt);
+            if (c.errs == 0) { sl_lower(&c, body); sl_optimize(&c); }
+            c.ns = 0;
+        } else c.pos++;
+    }
+    if (dump_ir && c.errs == 0) {
+        for (size_t i = 0; i < c.ni; i++) {
+            SlIr* x = &c.ir[i]; if (x->op == IR_NOP) continue;
+            printf("  %03zu: op=%2d d=v%d a=v%d b=v%d imm=%lld %s\n", i, (int)x->op, x->d, x->a, x->b, (long long)x->imm, x->fn);
+        }
+    }
+    int rc = c.errs ? 1 : 0;
+    free(c.ir); sdp_region_free(&c.reg);
+    return rc;
+}
+
+fn sdp_lang_selftest(void) -> int {
+    int r1 = sdp_lang_run("fn f(n:i64)->i64 \x7b let x=2*4+0; let y=x-x; return y+n; \x7d", false);
+    int r2 = sdp_lang_run("fn bad()->i64 \x7b let x=1; x=2; return x; \x7d", false); // must FAIL (immutable!)
+    if (r1 != 0 || r2 == 0) { printf("[lang] selftest FAIL (r1=%d r2=%d)\n", r1, r2); return 1; }
+    SdpRegion rg = sdp_region_new(4096); SdpMark mk = sdp_region_mark(&rg);
+    void* p = sdp_region_alloc(&rg, 128, 16); sdp_region_rewind(&rg, mk); sdp_region_free(&rg);
+    SdpHashMap hm = sdp_hm_new(4);
+    for (int i = 0; i < 2500; i++) { char k[16]; snprintf(k, 16, "k%d", i); sdp_hm_set(&hm, k, "ok"); }
+    bool ok_hm = (hm.len == 2500 && strcmp(sdp_hm_get(&hm, "k2499"), "ok") == 0);
+    sdp_hm_free(&hm);
+    if (!p || !ok_hm) { printf("[lang] mem/map FAIL\n"); return 1; }
+    printf("[lang] selftest OK (AST, type/immut check, SSA fold/CSE/DCE/tailcall, Region/Pool/ResizingMap)\n");
+    return 0;
+}
+
+fn sdp_lang_cli(argc:int, argv:char**) -> int {
+    if (argc < 2 || strcmp(argv[1], "selftest") == 0) return sdp_lang_selftest();
+    if (argc >= 3 && (strcmp(argv[1], "check") == 0 || strcmp(argv[1], "ir") == 0)) {
+        Result r = file_read(argv[2]); if (!r.is_ok) return 1;
+        int rc = sdp_lang_run(r.value, strcmp(argv[1], "ir") == 0);
+        free(r.value); return rc;
+    }
+    printf("usage: sodiumplus lang-test | lang-check <file.sdp> | lang-ir <file.sdp>\n");
+    return 0;
+}

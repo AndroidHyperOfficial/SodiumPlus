@@ -533,10 +533,10 @@ fn nc_emit_binop(nc: NatComp*, op: char*, lhs: NatVal, rhs: NatVal, pushed: bool
     NatVal rt={0,0}; return rt;
 }
 
-fn nc_parse_mul(nc: NatComp*) -> NatVal { NatVal l=nc_parse_unary(nc); while(nc_is(nc,"*")||nc_is(nc,"/")||nc_is(nc,"%")){char op[4];strcpy(op,nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,4)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_unary(nc),p);}} return l; }
-fn nc_parse_add(nc: NatComp*) -> NatVal { NatVal l=nc_parse_mul(nc); while(nc_is(nc,"+")||nc_is(nc,"-")){char op[4];strcpy(op,nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,3)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_mul(nc),p);}} return l; }
-fn nc_parse_bit(nc: NatComp*) -> NatVal { NatVal l=nc_parse_add(nc); while(nc_is(nc,"&")||nc_is(nc,"|")||nc_is(nc,"^")||nc_is(nc,"<<")||nc_is(nc,">>")){char op[4];strcpy(op,nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,2)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_add(nc),p);}} return l; }
-fn nc_parse_cmp(nc: NatComp*) -> NatVal { NatVal l=nc_parse_bit(nc); while(nc_is(nc,"==")||nc_is(nc,"!=")||nc_is(nc,"<")||nc_is(nc,"<=")||nc_is(nc,">")||nc_is(nc,">=")){char op[4];strcpy(op,nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,1)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_bit(nc),p);}} return l; }
+fn nc_parse_mul(nc: NatComp*) -> NatVal { NatVal l=nc_parse_unary(nc); while(nc_is(nc,"*")||nc_is(nc,"/")||nc_is(nc,"%")){char op[4]; snprintf(op, sizeof(op), "%.3s", nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,4)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_unary(nc),p);}} return l; }
+fn nc_parse_add(nc: NatComp*) -> NatVal { NatVal l=nc_parse_mul(nc); while(nc_is(nc,"+")||nc_is(nc,"-")){char op[4]; snprintf(op, sizeof(op), "%.3s", nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,3)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_mul(nc),p);}} return l; }
+fn nc_parse_bit(nc: NatComp*) -> NatVal { NatVal l=nc_parse_add(nc); while(nc_is(nc,"&")||nc_is(nc,"|")||nc_is(nc,"^")||nc_is(nc,"<<")||nc_is(nc,">>")){char op[4]; snprintf(op, sizeof(op), "%.3s", nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,2)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_add(nc),p);}} return l; }
+fn nc_parse_cmp(nc: NatComp*) -> NatVal { NatVal l=nc_parse_bit(nc); while(nc_is(nc,"==")||nc_is(nc,"!=")||nc_is(nc,"<")||nc_is(nc,"<=")||nc_is(nc,">")||nc_is(nc,">=")){char op[4]; snprintf(op, sizeof(op), "%.3s", nc->toks[nc->pos++].text);if(!nc_fast_rhs(nc,op,l,1)){bool p=false;if(l.is_const==0&&!nc_is_lit_leaf(nc)){nc_push_x0(nc);p=true;}l=nc_emit_binop(nc,op,l,nc_parse_bit(nc),p);}} return l; }
 fn nc_emit_cond_jump_false(nc: NatComp*) -> int64_t {
     if (nc->is_arm) { a64_cmp_imm(&nc->code,0,0); int64_t p=nc->code.len; a64_b_cond(&nc->code,0,0); return p; }
     else { x64_cmp_r_imm32(&nc->code,0,0); return x64_jz_rel32(&nc->code); }
@@ -1111,7 +1111,7 @@ fn nc_parse_stmt(nc: NatComp*) {
     }
     if (nc_eat(nc,"return")) {
         if (!nc_is(nc,";")&&!nc_is(nc,"\x7d")) { NatVal v=nc_parse_expr(nc); nc_emit_materialize(nc,v,0); }
-        if (nc->defer_cnt > 0) { if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); } }
+        if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); }
         nc->ret_patches[nc->ret_cnt++]=nc->is_arm?nc->code.len:x64_jmp_rel32(&nc->code); if (nc->is_arm) a64_b(&nc->code,0); nc_eat(nc,";"); return;
     }
     if (nc_eat(nc,"if")) {
@@ -1231,7 +1231,7 @@ fn nc_emit_fn_prologue(nc: NatComp*, param_cnt: int64_t) {
     }
 }
 fn nc_emit_fn_epilogue(nc: NatComp*) {
-    if (nc->defer_cnt > 0) { if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); } } nc->defer_cnt=0;
+    if (nc->defer_cnt > 0) { nc_push_x0(nc); nc_emit_defers(nc); nc_pop_x0(nc); } nc->defer_cnt=0;
     int64_t ep=nc->code.len; for (int64_t i=0;i<nc->ret_cnt;i++) nc_patch_jump(nc,nc->ret_patches[i],ep); nc->ret_cnt=0;
     if (nc->is_arm) { for(int64_t k=0;k<7;k++) a64_ldr(&nc->code,19+k,31,16+k*8); a64_ldr(&nc->code,29,31,0); a64_ldr(&nc->code,30,31,8); a64_add_imm(&nc->code,31,31,512); a64_ret(&nc->code); }
     else { x64_add_r_imm32(&nc->code,4,512); x64_pop(&nc->code,13); x64_pop(&nc->code,3); x64_pop(&nc->code,5); x64_ret(&nc->code); }
@@ -1483,7 +1483,7 @@ fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bo
     bool res=true;
     struct timespec _sp_t1; clock_gettime(CLOCK_MONOTONIC, &_sp_t1);
     if(getenv("SDP_TIMING")) fprintf(stderr,"[sdp-sp] %s compile=%lld us code=%lldB\n",is_arm?"arm64":"x86_64",(long long)((_sp_t1.tv_sec-_sp_t0.tv_sec)*1000000LL+(_sp_t1.tv_nsec-_sp_t0.tv_nsec)/1000LL),(long long)nc->code.len);
-    if (is_win64) { *out_code=nc->code; *out_iat_cnt=nc->win_iat_cnt; for(int64_t i=0;i<nc->win_iat_cnt;i++){out_iat_off[i]=nc->win_iat_off[i];out_iat_slot[i]=nc->win_iat_slot[i];} }
+    if (is_win64) { ByteBuf _cp = ByteBuf_new(nc->code.len > 0 ? nc->code.len : 1); if (nc->code.len > 0) memcpy(_cp.data, nc->code.data, (size_t)nc->code.len); _cp.len = nc->code.len; *out_code = _cp; *out_iat_cnt=nc->win_iat_cnt; for(int64_t i=0;i<nc->win_iat_cnt;i++){out_iat_off[i]=nc->win_iat_off[i];out_iat_slot[i]=nc->win_iat_slot[i];} }
     else { res=emit_elf64_binary(&nc->code,is_arm?0xB7:0x3E,out_path); }
     free(src); return res;
 }

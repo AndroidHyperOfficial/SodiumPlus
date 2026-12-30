@@ -164,7 +164,7 @@ fn nvm_jit_compile(prog: NvmProgram*) -> int64_t {
             } else if (op==0x20||op==0x21||op==0x22||op==0x23) {
                 int64_t r1=jit_arm_src(&b,bb,0); int64_t r2=jit_arm_src(&b,c,1); int64_t rd=jit_arm_dst(a,0);
                 a64_cmp_rr(&b,r1,r2); a64_cset(&b,rd,(op==0x21)?0:(op==0x22?0xC:(op==0x23?0xD:0xB))); jit_arm_commit(&b,a,rd);
-            } else if (op==0x30) { fix_patch[fix_cnt]=b.len; fix_target[fix_cnt++]=pc+1+sbx; a64_b(&b,0); }
+            } else if (op==0x30) { if (fix_cnt >= 512) { free(pc_off); free(b.data); return 0; } fix_patch[fix_cnt] = b.len; fix_target[fix_cnt++] = pc + 1 + sbx; a64_b(&b,0); }
             else if (op==0x31) { int64_t ra=jit_arm_src(&b,a,0); a64_cmp_imm(&b,ra,0); fix_patch[fix_cnt]=b.len; fix_target[fix_cnt++]=pc+1+sbx; a64_b_cond(&b,1,0); }
             else if (op==0x41||op==0xFF) { int64_t ra=jit_arm_src(&b,a,0); if(ra!=0) a64_mov_rr(&b,0,ra); for(int64_t k=0;k<7;k++) a64_ldr(&b,19+k,31,k*8); a64_add_imm(&b,31,31,64); a64_ret(&b); }
         } else {
@@ -213,7 +213,7 @@ fn cp_method_info(cp: CpPool*, mi: int64_t, oc: char**, on: char**, od: char**) 
 }
 fn cp_desc_nargs(desc: char*) -> int64_t {
     if (!desc||desc[0]!='(') return 0; int64_t n=0; int64_t i=1;
-    while (desc[i]&&desc[i]!=')') { if(desc[i]=='L'){while(desc[i]&&desc[i]!=';')i++;n++;} else if(desc[i]=='['){i++;continue;} else n++; i++; }
+    while (desc[i]&&desc[i]!=')') { if(desc[i]=='L'){while(desc[i]&&desc[i]!= ';')i++;n++;} else if(desc[i]=='['){i++;continue;} else n++; i++; }
     return n;
 }
 
@@ -353,16 +353,16 @@ L_J_CONCAT: {
             int64_t ai=0; int64_t k=1;
             for (int64_t ti=0; tmpl[ti]; ti++) {
                 if (tmpl[ti]==1 && md[k] && md[k]!=')') {
-                    if (md[k]=='L') { char* sv=(char*)(uintptr_t)regs[base+ai]; if(sv)strncat(out,sv,500-strlen(out)); while(md[k]&&md[k]!=';')k++; }
-                    else { char t[32]; snprintf(t,32,"%lld",(long long)regs[base+ai]); strncat(out,t,500-strlen(out)); }
+                    if (md[k]=='L') { char* sv=(char*)(uintptr_t)regs[base+ai]; if(sv){ size_t _ol = strlen(out); if (_ol < 500) strncat(out, sv, 500 - _ol); } while(md[k]&&md[k]!= ';')k++; }
+                    else { char t[32]; snprintf(t,32,"%lld",(long long)regs[base+ai]); { size_t _ol = strlen(out); if (_ol < 500) strncat(out, t, 500 - _ol); } }
                     ai++; k++;
                 } else { size_t ol=strlen(out); if(ol<500){ out[ol]=tmpl[ti]; out[ol+1]=0; } }
             }
         } else {
             int64_t ai=0; int64_t k=1;
             while (md[k] && md[k]!=')') {
-                if (md[k]=='L') { char* sv=(char*)(uintptr_t)regs[base+ai]; if(sv)strncat(out,sv,500-strlen(out)); while(md[k]&&md[k]!=';')k++; }
-                else { char t[32]; snprintf(t,32,"%lld",(long long)regs[base+ai]); strncat(out,t,500-strlen(out)); }
+                if (md[k]=='L') { char* sv=(char*)(uintptr_t)regs[base+ai]; if(sv){ size_t _ol = strlen(out); if (_ol < 500) strncat(out, sv, 500 - _ol); } while(md[k]&&md[k]!= ';')k++; }
+                else { char t[32]; snprintf(t,32,"%lld",(long long)regs[base+ai]); { size_t _ol = strlen(out); if (_ol < 500) strncat(out, t, 500 - _ol); } }
                 ai++; k++;
             }
         }
@@ -411,7 +411,7 @@ fn nvm_load_cache(path: char*, prog: NvmProgram*) -> bool {
     cur_arch_se=5;
 #endif
     if ((ByteBuf_get_u32_le(&b,4)&0xFFFF)!=cur_arch_se){free(raw);return false;}
-    int64_t clen=ByteBuf_get_u32_le(&b,16); int64_t jlen=ByteBuf_get_u32_le(&b,20);
+    if (sz < 24) { free(raw); return false; } int64_t clen = ByteBuf_get_u32_le(&b, 16); int64_t jlen = ByteBuf_get_u32_le(&b, 20); if (clen < 0 || clen > 1048576 || jlen < 0 || jlen > 16777216 || 24LL + clen * 4LL + jlen > (int64_t)sz) { free(raw); return false; }
     prog->code_len=clen; prog->code=(int64_t*)malloc((size_t)clen*sizeof(int64_t)); int64_t off=24;
     for(int64_t i=0;i<clen;i++){prog->code[i]=ByteBuf_get_u32_le(&b,off);off+=4;}
     if (jlen>0) { int64_t es=((jlen+4095)/4096)*4096; int64_t mem=os_alloc_rw(es); memcpy((void*)mem,raw+off,(size_t)jlen); os_make_exec(mem,es); prog->jit_ptr=mem; prog->jit_len=jlen; }
@@ -446,14 +446,14 @@ fn nvm_compile_sdp(src_path: char*, out_prog: NvmProgram*) -> bool {
                 if(toks[p].kind==1&&strcmp(toks[p+1].text,"=")==0){
                     int64_t rd=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) rd=k; p+=2;
                     int64_t r1=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) r1=k; p++;
-                    char op[4]; strcpy(op,toks[p++].text);
+                    char op[4]; snprintf(op, sizeof(op), "%.3s", toks[p++].text);
                     int64_t r2=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) r2=k; p++;
                     if(rd>=0&&r1>=0&&r2>=0) code[clen++]=nvm_abc(strcmp(op,"+")==0?0x10:(strcmp(op,"-")==0?0x11:0x12),rd,r1,r2);
                     if(strcmp(toks[p].text,";")==0)p++;
                 } else p++;
             }
             if(strcmp(toks[p].text,"\x7d")==0)p++;
-            code[clen++]=nvm_asbx(0x14,ri,1); code[clen++]=nvm_asbx(0x30,0,ltop-(clen+1));
+            code[clen++]=nvm_asbx(0x14,ri,1); { int64_t _rl=ltop-(clen+1); code[clen++]=nvm_asbx(0x30,0,_rl); }
             code[je]=(code[je]&0xFFFF)|(((clen-(je+1))&0xFFFF)<<16); continue;
         }
         if (strcmp(toks[p].text,"return")==0) {
@@ -468,7 +468,7 @@ fn nvm_compile_sdp(src_path: char*, out_prog: NvmProgram*) -> bool {
 }
 
 fn NvmScript_open(path: char*) -> NvmScript {
-    NvmScript s; memset(&s,0,sizeof(NvmScript)); strncpy(s.path,path,255);
+    NvmScript s; memset(&s,0,sizeof(NvmScript)); strncpy(s.path, path, 255); s.path[255] = 0;
     struct stat st; if(stat(path,&st)==0) s.last_mtime=(int64_t)st.st_mtime;
     nvm_compile_sdp(path,&s.prog); return s;
 }

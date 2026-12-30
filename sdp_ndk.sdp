@@ -242,7 +242,7 @@ fn sdp_ndk_new_app(name: char*, pkg: char*) -> int {
 }
 
 fn sdp_ndk_build_so(in_c: char*, out_so: char*) -> int {
-    char* cc = (system("command -v clang >/dev/null 2>&1") == 0) ? "clang" : "gcc";
+    char* cc = sdp_has_executable("clang") ? "clang" : "gcc";
     int rc = 1; pid_t pid = fork();
     if (pid == 0) { char* av[9] = { cc, "-O3", "-shared", "-fPIC", "-Wno-everything", in_c, "-o", out_so, 0 }; execvp(cc, av); _exit(127); }
     if (pid > 0) { int st = 0; waitpid(pid, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1; }

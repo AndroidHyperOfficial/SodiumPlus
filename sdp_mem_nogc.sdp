@@ -1,0 +1,204 @@
+// sdp_mem_nogc.sdp — Deterministic Region Arena, Freelist Pool, Slice, Str & Resizing Map
+// Zero Garbage Collector, zero JVM, zero pause times.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct SdpSlab {
+    mem:uint8_t*,
+    cap:size_t,
+    used:size_t,
+    prev:SdpSlab*,
+}
+
+typedef struct {
+    SdpSlab* cur;
+    size_t   default_cap;
+    size_t   total_allocs;
+} SdpRegion;
+
+typedef struct {
+    SdpSlab* slab;
+    size_t   used;
+} SdpMark;
+
+fn sdp_region_new(slab_cap:size_t) -> SdpRegion {
+    if (slab_cap < 4096) slab_cap = 1048576;
+    SdpSlab* s = (SdpSlab*)calloc(1, sizeof(SdpSlab));
+    if (s) { s->mem = (uint8_t*)malloc(slab_cap); s->cap = s->mem ? slab_cap : 0; }
+    SdpRegion r = { s, slab_cap, 0 };
+    return r;
+}
+
+fn sdp_region_alloc(r:SdpRegion*, size:size_t, align:size_t) -> void* {
+    if (!r || !r->cur) return 0;
+    if (align < 8) align = 8;
+    if ((align & (align - 1)) != 0) align = 8;
+    size_t mask = align - 1;
+    size_t off = (r->cur->used + mask) & ~mask;
+    if (off + size > r->cur->cap || off + size < off) {
+        size_t nc = (size + align > r->default_cap) ? (size + align) : r->default_cap;
+        SdpSlab* ns = (SdpSlab*)calloc(1, sizeof(SdpSlab));
+        if (!ns) return 0;
+        ns->mem = (uint8_t*)malloc(nc);
+        if (!ns->mem) { free(ns); return 0; }
+        ns->cap = nc; ns->prev = r->cur; r->cur = ns;
+        off = 0;
+    }
+    void* p = r->cur->mem + off;
+    r->cur->used = off + size;
+    r->total_allocs++;
+    return p;
+}
+
+fn sdp_region_mark(r:SdpRegion*) -> SdpMark {
+    SdpMark m = { r ? r->cur : 0, (r && r->cur) ? r->cur->used : 0 };
+    return m;
+}
+
+fn sdp_region_rewind(r:SdpRegion*, m:SdpMark) {
+    if (!r || !m.slab) return;
+    while (r->cur && r->cur != m.slab) {
+        SdpSlab* old = r->cur; r->cur = old->prev;
+        free(old->mem); free(old);
+    }
+    if (r->cur == m.slab) r->cur->used = m.used;
+}
+
+fn sdp_region_free(r:SdpRegion*) {
+    if (!r) return;
+    while (r->cur) {
+        SdpSlab* old = r->cur; r->cur = old->prev;
+        free(old->mem); free(old);
+    }
+    r->total_allocs = 0;
+}
+
+// O(1) fixed-size freelist pool (zero fragmentation, deterministic recycling)
+typedef struct {
+    uint8_t* buf;
+    void*    freelist;
+    size_t   slot_sz, cap, live;
+} SdpPool;
+
+fn sdp_pool_new(slot_sz:size_t, cap:size_t) -> SdpPool {
+    if (slot_sz < sizeof(void*)) slot_sz = sizeof(void*);
+    slot_sz = (slot_sz + 7u) & ~7u;
+    uint8_t* b = (cap > 0 && cap <= SIZE_MAX / slot_sz) ? (uint8_t*)calloc(cap, slot_sz) : 0;
+    void* head = 0;
+    if (b) {
+        for (size_t i = cap; i > 0; i--) {
+            void** slot = (void**)(b + (i - 1) * slot_sz);
+            *slot = head; head = slot;
+        }
+    }
+    SdpPool p = { b, head, slot_sz, b ? cap : 0, 0 };
+    return p;
+}
+fn sdp_pool_get(p:SdpPool*) -> void* {
+    if (!p || !p->freelist) return 0;
+    void** slot = (void**)p->freelist;
+    p->freelist = *slot; p->live++;
+    memset(slot, 0, p->slot_sz);
+    return slot;
+}
+fn sdp_pool_put(p:SdpPool*, ptr:void*) {
+    if (!p || !ptr || !p->buf) return;
+    uintptr_t lo = (uintptr_t)p->buf, hi = lo + p->cap * p->slot_sz, v = (uintptr_t)ptr;
+    if (v < lo || v >= hi || ((v - lo) % p->slot_sz) != 0) return;
+    void** slot = (void**)ptr; *slot = p->freelist; p->freelist = slot;
+    if (p->live > 0) p->live--;
+}
+fn sdp_pool_free(p:SdpPool*) { if (p && p->buf) { free(p->buf); p->buf = 0; p->freelist = 0; p->live = 0; } }
+
+// Bounds-checked fat-pointer slice & length-prefixed string view
+typedef struct { int64_t* ptr; size_t len; } SdpSlice64;
+typedef struct { const char* ptr; size_t len; } SdpStrView;
+
+static inline bool sdp_slice_get(SdpSlice64 s, size_t idx, int64_t* out) {
+    if (!s.ptr || idx >= s.len) return false;
+    *out = s.ptr[idx]; return true;
+}
+static inline bool sdp_slice_set(SdpSlice64 s, size_t idx, int64_t val) {
+    if (!s.ptr || idx >= s.len) return false;
+    s.ptr[idx] = val; return true;
+}
+
+// Keyed, dynamically resizing open-addressed HashMap (replaces fixed 1024-key Map)
+typedef struct { char* k; char* v; uint64_t h; uint8_t state; } SdpMapSlot;
+typedef struct { SdpMapSlot* slots; size_t cap, len, tombs; uint64_t seed; } SdpHashMap;
+
+static uint64_t sdp_khash(const char* s, uint64_t seed) {
+    uint64_t h = seed ^ 0x9E3779B97F4A7C15ULL;
+    while (s && *s) { h ^= (uint8_t)*s++; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 30; }
+    h *= 0x94D049BB133111EBULL; h ^= h >> 31;
+    return h ? h : 1ULL;
+}
+
+fn sdp_hm_new(init_cap:size_t) -> SdpHashMap {
+    size_t c = 64; while (c < init_cap) c <<= 1;
+    uint64_t seed = 0x517CC1B727220A95ULL;
+    (void)sdp_csprng((uint8_t*)&seed, 8);
+    SdpHashMap m = { (SdpMapSlot*)calloc(c, sizeof(SdpMapSlot)), c, 0, 0, seed };
+    return m;
+}
+
+static bool sdp_hm_rehash(SdpHashMap* m, size_t ncap) {
+    SdpMapSlot* ns = (SdpMapSlot*)calloc(ncap, sizeof(SdpMapSlot));
+    if (!ns) return false;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state != 1) continue;
+        size_t idx = (size_t)(m->slots[i].h & mask);
+        while (ns[idx].state == 1) idx = (idx + 1) & mask;
+        ns[idx] = m->slots[i];
+    }
+    free(m->slots); m->slots = ns; m->cap = ncap; m->tombs = 0;
+    return true;
+}
+
+fn sdp_hm_set(m:SdpHashMap*, k:char*, v:char*) -> bool {
+    if (!m || !k || !m->slots) return false;
+    if ((m->len + m->tombs + 1) * 10 >= m->cap * 7) {
+        if (!sdp_hm_rehash(m, m->cap << 1)) return false;
+    }
+    uint64_t h = sdp_khash(k, m->seed);
+    size_t mask = m->cap - 1, idx = (size_t)(h & mask), first_t = m->cap;
+    for (size_t p = 0; p < m->cap; p++) {
+        SdpMapSlot* sl = &m->slots[idx];
+        if (sl->state == 0) {
+            SdpMapSlot* dst = (first_t < m->cap) ? &m->slots[first_t] : sl;
+            if (dst->state == 2) m->tombs--;
+            dst->k = strdup(k); dst->v = strdup(v ? v : ""); dst->h = h; dst->state = 1;
+            m->len++; return (dst->k && dst->v);
+        }
+        if (sl->state == 2 && first_t == m->cap) first_t = idx;
+        else if (sl->state == 1 && sl->h == h && strcmp(sl->k, k) == 0) {
+            char* nv = strdup(v ? v : ""); if (!nv) return false;
+            free(sl->v); sl->v = nv; return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+fn sdp_hm_get(m:SdpHashMap*, k:char*) -> char* {
+    if (!m || !k || !m->slots) return "";
+    uint64_t h = sdp_khash(k, m->seed);
+    size_t mask = m->cap - 1, idx = (size_t)(h & mask);
+    for (size_t p = 0; p < m->cap; p++) {
+        SdpMapSlot* sl = &m->slots[idx];
+        if (sl->state == 0) return "";
+        if (sl->state == 1 && sl->h == h && strcmp(sl->k, k) == 0) return sl->v;
+        idx = (idx + 1) & mask;
+    }
+    return "";
+}
+
+fn sdp_hm_free(m:SdpHashMap*) {
+    if (!m || !m->slots) return;
+    for (size_t i = 0; i < m->cap; i++) if (m->slots[i].state == 1) { free(m->slots[i].k); free(m->slots[i].v); }
+    free(m->slots); m->slots = 0; m->len = 0; m->cap = 0;
+}

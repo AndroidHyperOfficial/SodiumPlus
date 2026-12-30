@@ -1,0 +1,341 @@
+// swp2_net.sdp — Live Wire SecureWeb v2.1 Server & Client (stronger than baseline HTTPS/TLS 1.3)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+uint8_t* sdp_read_file_safe(char* path, size_t max_bytes, size_t* out_len);
+
+static bool swp2n_send_all(int fd, const uint8_t* p, size_t n) {
+    size_t s = 0;
+    while (s < n) {
+        ssize_t r = send(fd, p + s, n - s, 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        s += (size_t)r;
+    }
+    return true;
+}
+
+static bool swp2n_recv_all(int fd, uint8_t* p, size_t n) {
+    size_t g = 0;
+    while (g < n) {
+        ssize_t r = recv(fd, p + g, n - g, 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        g += (size_t)r;
+    }
+    return true;
+}
+
+static void swp2n_tmo(int fd, int sec) {
+    struct timeval tv; tv.tv_sec = sec; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int swp2n_hex1(char c){ if(c>='0'&&c<='9')return c-'0'; if(c>='a'&&c<='f')return c-'a'+10; if(c>='A'&&c<='F')return c-'A'+10; return -1; }
+static int swp2n_parse_hex(const char* s, uint8_t* out, int max_b){ int n=0; while(s[0]&&s[1]&&n<max_b){ int h=swp2n_hex1(s[0]),l=swp2n_hex1(s[1]); if(h<0||l<0)return -1; out[n++]=(uint8_t)((h<<4)|l); s+=2; } return n; }
+
+static bool swp2n_load_psk(const char* p, uint8_t k[64]) {
+    size_t rl = 0;
+    uint8_t* raw = sdp_read_file_safe((char*)p, 4096, &rl);
+    if (!raw) return false;
+    bool ok = false;
+    if (rl == 64) { memcpy(k, raw, 64); ok = true; }
+    else if (rl >= 128) { raw[128] = 0; ok = (swp2n_parse_hex((char*)raw, k, 64) == 64); }
+    sdp_memzero_strict(raw, rl + 1); free(raw);
+    return ok;
+}
+
+static bool swp2n_x25519_gen(void** pk_out, uint8_t pub[32]) {
+    if (!sdp_evp_ready()) return false;
+    void* (*qkg)(void*,const char*,const char*,...) = dlsym(g_sdp_evp.lib, "EVP_PKEY_Q_keygen");
+    int   (*gpub)(const void*,uint8_t*,size_t*)   = dlsym(g_sdp_evp.lib, "EVP_PKEY_get_raw_public_key");
+    void  (*pfree)(void*)                         = dlsym(g_sdp_evp.lib, "EVP_PKEY_free");
+    if (!qkg || !gpub || !pfree) return false;
+    void* pk = qkg(0, 0, "X25519"); size_t l = 32;
+    if (!pk || gpub(pk, pub, &l) != 1 || l != 32) { if (pk) pfree(pk); return false; }
+    *pk_out = pk; return true;
+}
+
+static bool swp2n_x25519_ss(void* my_pk, const uint8_t peer[32], uint8_t ss[32]) {
+    void* (*npub)(int,void*,const uint8_t*,size_t) = dlsym(g_sdp_evp.lib, "EVP_PKEY_new_raw_public_key");
+    void* (*cnew)(void*,void*)                     = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_new");
+    void  (*cfree)(void*)                          = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_free");
+    int   (*dinit)(void*)                          = dlsym(g_sdp_evp.lib, "EVP_PKEY_derive_init");
+    int   (*dpeer)(void*,void*)                    = dlsym(g_sdp_evp.lib, "EVP_PKEY_derive_set_peer");
+    int   (*deriv)(void*,uint8_t*,size_t*)         = dlsym(g_sdp_evp.lib, "EVP_PKEY_derive");
+    void  (*pfree)(void*)                          = dlsym(g_sdp_evp.lib, "EVP_PKEY_free");
+    if (!npub||!cnew||!cfree||!dinit||!dpeer||!deriv||!pfree) return false;
+    void* pr = npub(1034, 0, peer, 32); if (!pr) return false;
+    void* cx = cnew(my_pk, 0); size_t l = 32; uint8_t z[32] = {0};
+    bool ok = cx && dinit(cx)==1 && dpeer(cx,pr)==1 && deriv(cx,ss,&l)==1 && l==32 && !sdp_ct_eq(ss,z,32);
+    if (cx) cfree(cx); pfree(pr); return ok;
+}
+
+static bool swp2n_mlkem_try_gen(void** pk_out, uint8_t ek[1568], size_t* ek_len) {
+    *pk_out = 0; *ek_len = 0;
+    if (!sdp_evp_ready() || !g_sdp_evp.has_mlkem) return false;
+    void* (*qkg)(void*,const char*,const char*,...) = dlsym(g_sdp_evp.lib, "EVP_PKEY_Q_keygen");
+    int   (*gpub)(const void*,uint8_t*,size_t*)   = dlsym(g_sdp_evp.lib, "EVP_PKEY_get_raw_public_key");
+    void  (*pfree)(void*)                         = dlsym(g_sdp_evp.lib, "EVP_PKEY_free");
+    if (!qkg || !gpub || !pfree) return false;
+    void* pk = qkg(0, 0, "ML-KEM-1024"); size_t l = 1568;
+    if (!pk || gpub(pk, ek, &l) != 1 || l != 1568) { if (pk) pfree(pk); return false; }
+    *pk_out = pk; *ek_len = l; return true;
+}
+
+static bool swp2n_mlkem_encap(const uint8_t ek[1568], size_t ek_len, uint8_t ct[1568], size_t* ct_len, uint8_t ss[32]) {
+    *ct_len = 0;
+    if (!sdp_evp_ready() || !g_sdp_evp.has_mlkem || ek_len != 1568) return false;
+    void* (*npex)(void*,const char*,const char*,const uint8_t*,size_t) = dlsym(g_sdp_evp.lib, "EVP_PKEY_new_raw_public_key_ex");
+    void* (*cnew)(void*,void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_new");
+    void  (*cfree)(void*)      = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_free");
+    void  (*pfree)(void*)      = dlsym(g_sdp_evp.lib, "EVP_PKEY_free");
+    if (!npex || !cnew || !cfree || !pfree) return false;
+    void* pk = npex(0, "ML-KEM-1024", 0, ek, ek_len); if (!pk) return false;
+    void* cx = cnew(pk, 0); size_t cl = 1568, sl = 32;
+    bool ok = cx && (*g_sdp_evp.encap_init)(cx, 0)==1 && (*g_sdp_evp.encap)(cx, ct, &cl, ss, &sl)==1 && sl==32;
+    if (cx) cfree(cx); pfree(pk); if (ok) *ct_len = cl; return ok;
+}
+
+static bool swp2n_mlkem_decap(void* my_pk, const uint8_t ct[1568], size_t ct_len, uint8_t ss[32]) {
+    if (!my_pk || !g_sdp_evp.has_mlkem || ct_len != 1568) return false;
+    void* (*cnew)(void*,void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_new");
+    void  (*cfree)(void*)      = dlsym(g_sdp_evp.lib, "EVP_PKEY_CTX_free");
+    if (!cnew || !cfree) return false;
+    void* cx = cnew(my_pk, 0); size_t sl = 32;
+    bool ok = cx && (*g_sdp_evp.decap_init)(cx, 0)==1 && (*g_sdp_evp.decap)(cx, ss, &sl, ct, ct_len)==1 && sl==32;
+    if (cx) cfree(cx); return ok;
+}
+
+static void swp2n_handle_client(int fd, const uint8_t psk[64], const uint8_t csec[32],
+                                const char* root, size_t rl, const uint8_t ip[4]) {
+    swp2n_tmo(fd, 5);
+    uint8_t c0[20];
+    if (!swp2n_recv_all(fd, c0, 20) || memcmp(c0, "SWP2C0", 6) != 0) { close(fd); return; }
+    uint8_t s0[22]; memcpy(s0, "SWP2S0", 6);
+    swp2_cookie_make((uint8_t*)csec, (uint8_t*)ip, 4, (uint64_t)time(0)/30ULL, s0 + 6);
+    if (!swp2n_send_all(fd, s0, 22)) { close(fd); return; }
+
+    uint8_t c1h[68];
+    if (!swp2n_recv_all(fd, c1h, 68) || memcmp(c1h, "SWP2C1", 6) != 0) { close(fd); return; }
+    if (!swp2_cookie_ok((uint8_t*)csec, (uint8_t*)ip, 4, c1h + 6)) { close(fd); return; }
+    size_t ek_len = (size_t)c1h[66] | ((size_t)c1h[67] << 8);
+    if (ek_len != 0 && ek_len != 1568) { close(fd); return; }
+    uint8_t ek[1568]; if (ek_len > 0 && !swp2n_recv_all(fd, ek, ek_len)) { close(fd); return; }
+
+    void* spk = 0; uint8_t es[32], xss[32], ns[12];
+    if (!sdp_csprng(ns, 12) || !swp2n_x25519_gen(&spk, es) || !swp2n_x25519_ss(spk, c1h + 34, xss)) {
+        void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (spk && pf) pf(spk);
+        close(fd); return;
+    }
+    void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) pf(spk);
+
+    uint8_t pq_ct[1568], pq_ss[32]; size_t ct_len = 0, pq_ss_len = 0;
+    if (ek_len == 1568 && swp2n_mlkem_encap(ek, ek_len, pq_ct, &ct_len, pq_ss)) pq_ss_len = 32;
+
+    ByteBuf tr = ByteBuf_new(4096);
+    for (int i=0;i<20;i++) ByteBuf_u8(&tr, c0[i]);
+    for (int i=0;i<22;i++) ByteBuf_u8(&tr, s0[i]);
+    for (int i=0;i<68;i++) ByteBuf_u8(&tr, c1h[i]);
+    for (size_t i=0;i<ek_len;i++) ByteBuf_u8(&tr, ek[i]);
+
+    uint8_t s1h[52]; memcpy(s1h, "SWP2S1", 6); memcpy(s1h + 6, ns, 12); memcpy(s1h + 18, es, 32);
+    s1h[50] = (uint8_t)(ct_len & 255); s1h[51] = (uint8_t)((ct_len >> 8) & 255);
+    for (int i=0;i<52;i++) ByteBuf_u8(&tr, s1h[i]);
+    for (size_t i=0;i<ct_len;i++) ByteBuf_u8(&tr, pq_ct[i]);
+
+    uint8_t s1_mac[32]; sdp_hmac_sha256((uint8_t*)psk, 64, tr.data, (size_t)tr.len, s1_mac);
+    bool sent_s1 = swp2n_send_all(fd, s1h, 52) && (ct_len==0 || swp2n_send_all(fd, pq_ct, ct_len)) && swp2n_send_all(fd, s1_mac, 32);
+    Swp2Sess se; memset(&se, 0, sizeof(se));
+    bool dk = sent_s1 && swp2_derive(&se, false, (uint8_t*)psk, xss, pq_ss_len?pq_ss:0, pq_ss_len, tr.data, (size_t)tr.len, false);
+    sdp_memzero_strict(xss, 32); sdp_memzero_strict(pq_ss, 32); free(tr.data);
+    if (!dk) { swp2_session_wipe(&se); close(fd); return; }
+
+    uint8_t l4[4];
+    if (!swp2n_recv_all(fd, l4, 4)) { swp2_session_wipe(&se); close(fd); return; }
+    size_t fl = (size_t)l4[0]|((size_t)l4[1]<<8)|((size_t)l4[2]<<16)|((size_t)l4[3]<<24);
+    if (fl < 53 || fl > 8192) { swp2_session_wipe(&se); close(fd); return; }
+    uint8_t* fb = (uint8_t*)malloc(fl);
+    ByteBuf req = ByteBuf_new(256);
+    bool rok = fb && swp2n_recv_all(fd, fb, fl) && swp2_open(&se, 1, fb, fl, &req);
+    free(fb);
+    if (!rok) { free(req.data); swp2_session_wipe(&se); close(fd); return; }
+    ByteBuf_u8(&req, 0);
+    char* rel = (char*)req.data; if (rel[0] == '/') rel++;
+    char full[PATH_MAX], can[PATH_MAX];
+    int wn = snprintf(full, sizeof(full), "%s/%s", root, rel);
+    int ff = -1;
+    if (wn > 0 && wn < PATH_MAX && rel[0] && !strstr(rel,"..") && !strchr(rel,'\\') && !strstr(rel,".swkey") &&
+        realpath(full, can) && !strncmp(can, root, rl) && (can[rl]=='/' || can[rl]==0)) {
+        ff = open(can, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    free(req.data);
+
+    uint8_t* buf = (uint8_t*)malloc(SWP2_CHUNK_SZ);
+    struct stat st;
+    if (ff >= 0 && fstat(ff, &st) == 0 && S_ISREG(st.st_mode) && buf) {
+        while (1) {
+            ssize_t n = read(ff, buf, SWP2_CHUNK_SZ);
+            if (n < 0) { if (errno == EINTR) continue; break; }
+            uint8_t d = (n == 0) ? (uint8_t)(2 | SWP2_FLG_EOF) : 2;
+            ByteBuf fr = ByteBuf_new((int64_t)n + 128);
+            bool ok = swp2_seal(&se, d, buf, (size_t)n, &fr);
+            uint8_t ol[4] = {(uint8_t)fr.len,(uint8_t)(fr.len>>8),(uint8_t)(fr.len>>16),(uint8_t)(fr.len>>24)};
+            if (ok) ok = swp2n_send_all(fd, ol, 4) && swp2n_send_all(fd, fr.data, (size_t)fr.len) && swp2_commit_tx(&se);
+            free(fr.data);
+            if (!ok || n == 0) break;
+        }
+    } else {
+        const char* nf = "404 Not Found\n";
+        ByteBuf fr = ByteBuf_new(128);
+        if (swp2_seal(&se, (uint8_t)(2 | SWP2_FLG_EOF), (uint8_t*)nf, strlen(nf), &fr)) {
+            uint8_t ol[4] = {(uint8_t)fr.len,(uint8_t)(fr.len>>8),(uint8_t)(fr.len>>16),(uint8_t)(fr.len>>24)};
+            swp2n_send_all(fd, ol, 4); swp2n_send_all(fd, fr.data, (size_t)fr.len); swp2_commit_tx(&se);
+        }
+        free(fr.data);
+    }
+    if (ff >= 0) close(ff);
+    sdp_memzero_strict(buf, SWP2_CHUNK_SZ); free(buf);
+    swp2_session_wipe(&se); close(fd);
+}
+
+fn swp2_net_fetch(host:char*, port:int, key_path:char*, remote_path:char*, out_path:char*, req_pq:bool) -> int {
+    uint8_t psk[64]; if (!swp2n_load_psk(key_path, psk)) return 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) { sdp_memzero_strict(psk,64); return 1; }
+    swp2n_tmo(fd, 10);
+    struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1 || connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    uint8_t nc[12], c0[20], s0[22];
+    if (!sdp_csprng(nc, 12)) { close(fd); sdp_memzero_strict(psk,64); return 1; }
+    memcpy(c0, "SWP2C0", 6); memcpy(c0 + 6, nc, 12); c0[18]=0; c0[19]=0;
+    if (!swp2n_send_all(fd, c0, 20) || !swp2n_recv_all(fd, s0, 22) || memcmp(s0, "SWP2S0", 6) != 0) {
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    void* cpk_x = 0; void* cpk_pq = 0; uint8_t ec[32], ek[1568]; size_t ek_len = 0;
+    if (!swp2n_x25519_gen(&cpk_x, ec)) { close(fd); sdp_memzero_strict(psk,64); return 1; }
+    bool has_pq = swp2n_mlkem_try_gen(&cpk_pq, ek, &ek_len);
+    if (req_pq && !has_pq) {
+        void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) { pf(cpk_x); if(cpk_pq) pf(cpk_pq); }
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    uint8_t c1h[68]; memcpy(c1h, "SWP2C1", 6); memcpy(c1h + 6, s0 + 6, 16);
+    memcpy(c1h + 22, nc, 12); memcpy(c1h + 34, ec, 32);
+    c1h[66] = (uint8_t)(ek_len & 255); c1h[67] = (uint8_t)((ek_len >> 8) & 255);
+    if (!swp2n_send_all(fd, c1h, 68) || (ek_len > 0 && !swp2n_send_all(fd, ek, ek_len))) {
+        void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) { pf(cpk_x); if(cpk_pq) pf(cpk_pq); }
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    uint8_t s1h[52], pq_ct[1568], s1_mac[32];
+    if (!swp2n_recv_all(fd, s1h, 52) || memcmp(s1h, "SWP2S1", 6) != 0) {
+        void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) { pf(cpk_x); if(cpk_pq) pf(cpk_pq); }
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    size_t ct_len = (size_t)s1h[50] | ((size_t)s1h[51] << 8);
+    if ((ct_len != 0 && ct_len != 1568) || (ct_len > 0 && !swp2n_recv_all(fd, pq_ct, ct_len)) || !swp2n_recv_all(fd, s1_mac, 32)) {
+        void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) { pf(cpk_x); if(cpk_pq) pf(cpk_pq); }
+        close(fd); sdp_memzero_strict(psk,64); return 1;
+    }
+    ByteBuf tr = ByteBuf_new(4096);
+    for (int i=0;i<20;i++) ByteBuf_u8(&tr, c0[i]);
+    for (int i=0;i<22;i++) ByteBuf_u8(&tr, s0[i]);
+    for (int i=0;i<68;i++) ByteBuf_u8(&tr, c1h[i]);
+    for (size_t i=0;i<ek_len;i++) ByteBuf_u8(&tr, ek[i]);
+    for (int i=0;i<52;i++) ByteBuf_u8(&tr, s1h[i]);
+    for (size_t i=0;i<ct_len;i++) ByteBuf_u8(&tr, pq_ct[i]);
+    uint8_t exp_mac[32]; sdp_hmac_sha256(psk, 64, tr.data, (size_t)tr.len, exp_mac);
+    uint8_t xss[32], pq_ss[32]; size_t pq_ss_len = 0;
+    bool ok_auth = sdp_ct_eq(s1_mac, exp_mac, 32) && swp2n_x25519_ss(cpk_x, s1h + 18, xss);
+    if (ok_auth && ct_len == 1568 && swp2n_mlkem_decap(cpk_pq, pq_ct, ct_len, pq_ss)) pq_ss_len = 32;
+    void (*pf)(void*) = dlsym(g_sdp_evp.lib, "EVP_PKEY_free"); if (pf) { pf(cpk_x); if(cpk_pq) pf(cpk_pq); }
+    Swp2Sess se; memset(&se, 0, sizeof(se));
+    bool dk = ok_auth && swp2_derive(&se, true, psk, xss, pq_ss_len?pq_ss:0, pq_ss_len, tr.data, (size_t)tr.len, req_pq);
+    sdp_memzero_strict(xss, 32); sdp_memzero_strict(pq_ss, 32); sdp_memzero_strict(psk, 64); free(tr.data);
+    if (!dk) { swp2_session_wipe(&se); close(fd); return 1; }
+
+    ByteBuf rf = ByteBuf_new(256);
+    swp2_seal(&se, 1, (uint8_t*)remote_path, strlen(remote_path), &rf);
+    uint8_t rl[4] = {(uint8_t)rf.len,(uint8_t)(rf.len>>8),(uint8_t)(rf.len>>16),(uint8_t)(rf.len>>24)};
+    bool sok = swp2n_send_all(fd, rl, 4) && swp2n_send_all(fd, rf.data, (size_t)rf.len) && swp2_commit_tx(&se);
+    free(rf.data);
+    if (!sok) { swp2_session_wipe(&se); close(fd); return 1; }
+
+    int ofd = (out_path && out_path[0]) ? open(out_path, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC, 0600) : STDOUT_FILENO;
+    if (ofd < 0) { swp2_session_wipe(&se); close(fd); return 1; }
+    bool eof_seen = false, rx_ok = true;
+    while (rx_ok && !eof_seen) {
+        uint8_t l4[4]; if (!swp2n_recv_all(fd, l4, 4)) { rx_ok = false; break; }
+        size_t fl = (size_t)l4[0]|((size_t)l4[1]<<8)|((size_t)l4[2]<<16)|((size_t)l4[3]<<24);
+        if (fl < 53 || fl > SWP2_CHUNK_SZ + 4096) { rx_ok = false; break; }
+        uint8_t* fb = (uint8_t*)malloc(fl); ByteBuf pt = ByteBuf_new((int64_t)fl);
+        if (!fb || !swp2n_recv_all(fd, fb, fl)) { free(fb); free(pt.data); rx_ok = false; break; }
+        uint8_t d = fb[12];
+        if (d == (uint8_t)(2 | SWP2_FLG_CHAFF)) rx_ok = swp2_open(&se, d, fb, fl, &pt);
+        else if (d == (uint8_t)(2 | SWP2_FLG_EOF)) { rx_ok = swp2_open(&se, d, fb, fl, &pt); if (rx_ok && pt.len > 0) rx_ok = sdp_write_exact(ofd, pt.data, (size_t)pt.len); eof_seen = rx_ok; }
+        else if (d == 2) { rx_ok = swp2_open(&se, 2, fb, fl, &pt); if (rx_ok && pt.len > 0) rx_ok = sdp_write_exact(ofd, pt.data, (size_t)pt.len); }
+        else rx_ok = false;
+        sdp_memzero_strict(pt.data, (size_t)pt.len); free(pt.data); free(fb);
+    }
+    if (ofd != STDOUT_FILENO) close(ofd);
+    swp2_session_wipe(&se); close(fd);
+    return (rx_ok && eof_seen) ? 0 : 1;
+}
+
+fn swp2_net_selftest(void) -> int {
+    signal(SIGPIPE, SIG_IGN);
+    uint8_t psk[64], csec[32]; sdp_csprng(psk, 64); sdp_csprng(csec, 32);
+    char kf[] = "./.swp2_k_XXXXXX", df[] = "./swp2_d_XXXXXX", of[] = "./.swp2_o_XXXXXX";
+    int dk = mkstemp(kf); if (dk >= 0) close(dk);
+    int dd = mkstemp(df); if (dd >= 0) close(dd);
+    int dof = mkstemp(of); if (dof >= 0) close(dof);
+    sdp_write_file_atomic(kf, psk, 64, 0600);
+    const char* msg = "LIVE-TCP-HYBRID-MLKEM1024-DUAL-AEAD-OK";
+    sdp_write_file_atomic(df, (uint8_t*)msg, strlen(msg), 0600);
+
+    char cwd[PATH_MAX];
+    if (!realpath(".", cwd)) strcpy(cwd, ".");
+    size_t cwd_len = strlen(cwd);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    if (bind(srv, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(srv, 4) != 0) { close(srv); return 1; }
+    socklen_t al = sizeof(a); getsockname(srv, (struct sockaddr*)&a, &al);
+    int port = (int)ntohs(a.sin_port);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct pollfd pfd = { srv, POLLIN, 0 };
+        if (poll(&pfd, 1, 5000) > 0) {
+            struct sockaddr_in cli; socklen_t cl = sizeof(cli);
+            int cfd = accept(srv, (struct sockaddr*)&cli, &cl);
+            if (cfd >= 0) { uint8_t ip[4]={127,0,0,1}; swp2n_handle_client(cfd, psk, csec, cwd, cwd_len, ip); }
+        }
+        close(srv); _exit(0);
+    }
+    close(srv);
+    int rc = swp2_net_fetch("127.0.0.1", port, kf, strrchr(df, '/') + 1, of, g_sdp_evp.has_mlkem);
+    int st = 0; waitpid(pid, &st, 0);
+    size_t ol = 0; uint8_t* got = sdp_read_file_safe(of, 4096, &ol);
+    bool ok = (rc == 0 && got && ol == strlen(msg) && memcmp(got, msg, ol) == 0);
+    free(got); remove(kf); remove(df); remove(of);
+    printf("[swp2-net] %s (live TCP: stateless cookie + %s + 4-key dual-AEAD + PADME + EOF auth)\n",
+           ok ? "selftest OK" : "FAIL", g_sdp_evp.has_mlkem ? "X25519+ML-KEM-1024" : "X25519");
+    return ok ? 0 : 1;
+}

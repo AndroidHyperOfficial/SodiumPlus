@@ -38,12 +38,11 @@ static uint64_t wd_rd_ctr(const char* p) {
     uint8_t b[8]={0}; ssize_t r=read(fd,b,8); close(fd); return r==8?wd_get64(b):0;
 }
 static bool wd_wr_ctr(const char* p, uint64_t v) {
-    if (!p || !p[0]) return true; int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600); if(fd<0)return false;
-    uint8_t b[8]; wd_put64(b,v); ssize_t w=write(fd,b,8); close(fd); return w==8;
+    if (!p || !p[0]) return true; uint8_t b[8]; wd_put64(b, v); return sdp_write_file_atomic((char*)p, b, 8, 0600);
 }
 
 fn hwdrm_seal(path: char*, data: uint8_t*, len: int64_t, mk32: uint8_t*, pol: WdrmPolicy*, pkcs11: char*) -> int {
-    if (!path || !mk32 || !pol || len < 0 || len > 67108864) return WSOD_DRM_ERR_IO;
+    if (!path || !mk32 || !pol || len < 0 || len > INT64_MAX - 68) return WSOD_DRM_ERR_IO;
     int tee = hwdrm_detect_tee(pkcs11);
     if (pol->require_hw && tee == WSOD_TEE_NONE) return WSOD_DRM_ERR_NO_HW;
     uint8_t nonce[12]; if (!rng_bytes(nonce, 12)) return WSOD_DRM_ERR_IO;
@@ -65,7 +64,7 @@ fn hwdrm_open(path: char*, mk32: uint8_t*, now_u: uint64_t, dev_id: char*, ctr_p
     if (!path || !mk32 || !out) return WSOD_DRM_ERR_IO;
     if (req_hw && hwdrm_detect_tee(pkcs11) == WSOD_TEE_NONE) return WSOD_DRM_ERR_NO_HW;
     int fd = open(path, O_RDONLY|O_NOFOLLOW); if (fd < 0) return WSOD_DRM_ERR_IO;
-    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<68 || st.st_size>67109000) { close(fd); return WSOD_DRM_ERR_IO; }
+    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<68 || 0) { close(fd); return WSOD_DRM_ERR_IO; }
     size_t sz=(size_t)st.st_size; uint8_t* raw=(uint8_t*)malloc(sz); if(!raw){close(fd);return WSOD_DRM_ERR_IO;}
     if ((size_t)read(fd,raw,sz)!=sz) { sdp_memzero(raw,sz);free(raw);close(fd);return WSOD_DRM_ERR_IO; } close(fd);
     if (memcmp(raw,"WDRM",4)!=0 || raw[4]!=2) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_AUTH; }

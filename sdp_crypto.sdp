@@ -22,8 +22,11 @@ static bool sdp_ct_eq(const uint8_t* a, const uint8_t* b, size_t n) {
     return d == 0;
 }
 
+static pthread_mutex_t g_sdp_cry_mu = PTHREAD_MUTEX_INITIALIZER;
 static void sdp_crypto_init(void) {
-    if (g_sdp_crypto_ok) return;
+    if (__atomic_load_n(&g_sdp_crypto_ok, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_sdp_cry_mu);
+    if (g_sdp_crypto_ok) { pthread_mutex_unlock(&g_sdp_cry_mu); return; }
     int cnt = 0; int n = 2;
     while (cnt < 64) {
         bool pr = true;
@@ -35,7 +38,8 @@ static void sdp_crypto_init(void) {
         }
         n++;
     }
-    g_sdp_crypto_ok = true;
+    __atomic_store_n(&g_sdp_crypto_ok, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_sdp_cry_mu);
 }
 
 static uint32_t sdp_rr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }

@@ -1,0 +1,142 @@
+#include <errno.h>
+// sdp_crypto_evp.sdp — Thread-safe hardware-accelerated crypto + CSPRNG
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+
+typedef struct {
+    void* lib;
+    const void* (*md_sha256)(void);
+    const void* (*md_sha512)(void);
+    const void* (*md_b2b512)(void);
+    int   (*evp_digest)(const void*, size_t, uint8_t*, unsigned int*, const void*, void*);
+    const void* (*c_aes256gcm)(void);
+    const void* (*c_chachapoly)(void);
+    void* (*cctx_new)(void);
+    void  (*cctx_free)(void*);
+    int   (*cctx_ctrl)(void*, int, int, void*);
+    int   (*enc_init)(void*, const void*, void*, const uint8_t*, const uint8_t*);
+    int   (*enc_upd)(void*, uint8_t*, int*, const uint8_t*, int);
+    int   (*enc_fin)(void*, uint8_t*, int*);
+    int   (*dec_init)(void*, const void*, void*, const uint8_t*, const uint8_t*);
+    int   (*dec_upd)(void*, uint8_t*, int*, const uint8_t*, int);
+    int   (*dec_fin)(void*, uint8_t*, int*);
+    int   (*encap_init)(void*, const void*);
+    int   (*encap)(void*, uint8_t*, size_t*, uint8_t*, size_t*);
+    int   (*decap_init)(void*, const void*);
+    int   (*decap)(void*, uint8_t*, size_t*, const uint8_t*, size_t);
+    bool  loaded;
+    bool  has_mlkem;
+} SdpEvp;
+
+static SdpEvp g_sdp_evp;
+static pthread_mutex_t g_sdp_evp_mu = PTHREAD_MUTEX_INITIALIZER;
+
+fn sdp_csprng(out:uint8_t*, n:size_t) -> bool {
+    if (!out || n == 0) return false;
+    size_t got = 0;
+#if defined(__linux__)
+    while (got < n) {
+        ssize_t r = getrandom(out + got, n - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (got == n) return true;
+#endif
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return false;
+    size_t rd = fread(out + got, 1, n - got, f);
+    fclose(f);
+    return (got + rd) == n;
+}
+
+fn sdp_evp_ready(void) -> bool {
+    pthread_mutex_lock(&g_sdp_evp_mu);
+    if (g_sdp_evp.loaded) { pthread_mutex_unlock(&g_sdp_evp_mu); return true; }
+    void* h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) { pthread_mutex_unlock(&g_sdp_evp_mu); return false; }
+    g_sdp_evp.lib          = h;
+    g_sdp_evp.md_sha256    = dlsym(h, "EVP_sha256");
+    g_sdp_evp.md_sha512    = dlsym(h, "EVP_sha512");
+    g_sdp_evp.md_b2b512    = dlsym(h, "EVP_blake2b512");
+    g_sdp_evp.evp_digest   = dlsym(h, "EVP_Digest");
+    g_sdp_evp.c_aes256gcm  = dlsym(h, "EVP_aes_256_gcm");
+    g_sdp_evp.c_chachapoly = dlsym(h, "EVP_chacha20_poly1305");
+    g_sdp_evp.cctx_new     = dlsym(h, "EVP_CIPHER_CTX_new");
+    g_sdp_evp.cctx_free    = dlsym(h, "EVP_CIPHER_CTX_free");
+    g_sdp_evp.cctx_ctrl    = dlsym(h, "EVP_CIPHER_CTX_ctrl");
+    g_sdp_evp.enc_init     = dlsym(h, "EVP_EncryptInit_ex");
+    g_sdp_evp.enc_upd      = dlsym(h, "EVP_EncryptUpdate");
+    g_sdp_evp.enc_fin      = dlsym(h, "EVP_EncryptFinal_ex");
+    g_sdp_evp.dec_init     = dlsym(h, "EVP_DecryptInit_ex");
+    g_sdp_evp.dec_upd      = dlsym(h, "EVP_DecryptUpdate");
+    g_sdp_evp.dec_fin      = dlsym(h, "EVP_DecryptFinal_ex");
+    g_sdp_evp.encap_init   = dlsym(h, "EVP_PKEY_encapsulate_init");
+    g_sdp_evp.encap        = dlsym(h, "EVP_PKEY_encapsulate");
+    g_sdp_evp.decap_init   = dlsym(h, "EVP_PKEY_decapsulate_init");
+    g_sdp_evp.decap        = dlsym(h, "EVP_PKEY_decapsulate");
+    g_sdp_evp.has_mlkem    = (g_sdp_evp.encap_init && g_sdp_evp.encap &&
+                              g_sdp_evp.decap_init && g_sdp_evp.decap);
+    g_sdp_evp.loaded = (g_sdp_evp.evp_digest && g_sdp_evp.md_sha512 &&
+                        g_sdp_evp.c_aes256gcm && g_sdp_evp.c_chachapoly &&
+                        g_sdp_evp.cctx_new && g_sdp_evp.enc_init && g_sdp_evp.dec_init);
+    bool ok = g_sdp_evp.loaded;
+    pthread_mutex_unlock(&g_sdp_evp_mu);
+    return ok;
+}
+
+fn sdp_sha512_evp(data:uint8_t*, len:size_t, out64:uint8_t*) -> bool {
+    if (!sdp_evp_ready() || !out64) return false;
+    unsigned int ol = 0;
+    return (*g_sdp_evp.evp_digest)(data, len, out64, &ol, (*g_sdp_evp.md_sha512)(), 0) == 1 && ol == 64;
+}
+
+fn sdp_blake2b512_evp(data:uint8_t*, len:size_t, out64:uint8_t*) -> bool {
+    if (!sdp_evp_ready() || !g_sdp_evp.md_b2b512 || !out64) return false;
+    unsigned int ol = 0;
+    return (*g_sdp_evp.evp_digest)(data, len, out64, &ol, (*g_sdp_evp.md_b2b512)(), 0) == 1 && ol == 64;
+}
+
+fn sdp_aead_seal_ct(is_cc:bool, key32:uint8_t*, nonce12:uint8_t*, aad:uint8_t*, aad_len:size_t,
+                    pt:uint8_t*, len:size_t, ct:uint8_t*, tag16:uint8_t*) -> bool {
+    if (!sdp_evp_ready()) return false;
+    void* ctx = (*g_sdp_evp.cctx_new)();
+    if (!ctx) return false;
+    const void* ciph = is_cc ? (*g_sdp_evp.c_chachapoly)() : (*g_sdp_evp.c_aes256gcm)();
+    int ol = 0, fl = 0;
+    bool ok = ((*g_sdp_evp.enc_init)(ctx, ciph, 0, 0, 0) == 1) &&
+              ((*g_sdp_evp.cctx_ctrl)(ctx, 0x9, 12, 0) == 1) &&
+              ((*g_sdp_evp.enc_init)(ctx, 0, 0, key32, nonce12) == 1);
+    if (ok && aad_len > 0) ok = ((*g_sdp_evp.enc_upd)(ctx, 0, &ol, aad, (int)aad_len) == 1);
+    if (ok && len > 0)     ok = ((*g_sdp_evp.enc_upd)(ctx, ct, &ol, pt, (int)len) == 1);
+    if (ok)                ok = ((*g_sdp_evp.enc_fin)(ctx, ct + ol, &fl) == 1);
+    if (ok)                ok = ((*g_sdp_evp.cctx_ctrl)(ctx, 0x10, 16, tag16) == 1);
+    (*g_sdp_evp.cctx_free)(ctx);
+    return ok;
+}
+
+fn sdp_aead_open_ct(is_cc:bool, key32:uint8_t*, nonce12:uint8_t*, aad:uint8_t*, aad_len:size_t,
+                    ct:uint8_t*, len:size_t, tag16:uint8_t*, pt:uint8_t*) -> bool {
+    if (!sdp_evp_ready()) return false;
+    void* ctx = (*g_sdp_evp.cctx_new)();
+    if (!ctx) return false;
+    const void* ciph = is_cc ? (*g_sdp_evp.c_chachapoly)() : (*g_sdp_evp.c_aes256gcm)();
+    int ol = 0, fl = 0;
+    bool ok = ((*g_sdp_evp.dec_init)(ctx, ciph, 0, 0, 0) == 1) &&
+              ((*g_sdp_evp.cctx_ctrl)(ctx, 0x9, 12, 0) == 1) &&
+              ((*g_sdp_evp.dec_init)(ctx, 0, 0, key32, nonce12) == 1);
+    if (ok && aad_len > 0) ok = ((*g_sdp_evp.dec_upd)(ctx, 0, &ol, aad, (int)aad_len) == 1);
+    if (ok && len > 0)     ok = ((*g_sdp_evp.dec_upd)(ctx, pt, &ol, ct, (int)len) == 1);
+    if (ok)                ok = ((*g_sdp_evp.cctx_ctrl)(ctx, 0x11, 16, tag16) == 1);
+    if (ok)                ok = ((*g_sdp_evp.dec_fin)(ctx, pt + ol, &fl) == 1);
+    (*g_sdp_evp.cctx_free)(ctx);
+    if (!ok && len > 0) sdp_memzero_strict(pt, len);
+    return ok;
+}

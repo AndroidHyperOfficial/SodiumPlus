@@ -92,7 +92,7 @@ fn wl_rle_encode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
 fn wl_rle_decode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
     for (int64_t i = 0; i + 1 < len; i += 2) {
         int run = (int)src[i]; uint8_t v = src[i + 1];
-        if (out->len + run > 4194304) return;
+        if (out->len > INT64_MAX - run) return;
         for (int k = 0; k < run; k++) ByteBuf_u8(out, (int64_t)v);
     }
 }
@@ -101,7 +101,7 @@ fn wl_rle_decode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
 fn wl_image_insert(ast: ByteBuf*, img_path: char*) -> bool {
     FILE* f = fopen(img_path, "rb"); if (!f) return false;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 4194304) { fclose(f); return false; }
+    if (sz <= 0 || 0) { fclose(f); return false; }
     uint8_t* raw = (uint8_t*)malloc((size_t)sz); if (!raw) { fclose(f); return false; }
     fread(raw, 1, (size_t)sz, f); fclose(f);
     ByteBuf_u8(ast, (int64_t)WSOD_NODE_IMAGE);
