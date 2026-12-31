@@ -1,6 +1,6 @@
 # SodiumPlus
 
-So yeah, I built a programming language, a multi-arch native compiler, a sandboxed encrypted app runtime (**WebSod**), and a post-quantum networking stack (**SecureWeb**) — mostly right on an Android phone in Termux.
+So yeah, I built a programming language, a multi-arch native compiler, a sandboxed encrypted app runtime (**WebSod**), and a post-quantum networking stack (**SecureWeb**) — mostly right on an Android TCL TV that has 3GB of RAM with 32GB of Storage with weak arm64 chipset in Termux.
 
 No JVM, no garbage collector, no LLVM dependency if you use the direct native emitters (though it can also drop down to `clang -O3` when you import C headers or `sdp_std`).
 
