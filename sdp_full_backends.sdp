@@ -362,6 +362,126 @@ static bool fb_wrap_uefi_pe(ByteBuf* code, int is_arm64, const char* out_path) {
 // =========================================================================
 // FULL x86_64 MULTI-OS EMITTER (FreeBSD/OpenBSD/NetBSD/DragonFly/Haiku/macOS/UEFI)
 // =========================================================================
+
+static int32_t fb_opt_ir_ex(FbState* s, int imm_in_a, int bits) {
+    if (!s || !s->ir || s->icnt <= 0) return 0;
+    int32_t total = 0;
+    int64_t cv[128]; uint8_t isc[128]; int32_t al[128];
+    for (int pass = 0; pass < 4; pass++) {
+        int32_t ch = 0;
+        memset(isc, 0, sizeof(isc));
+        for (int r = 0; r < 128; r++) al[r] = r;
+        for (int32_t i = 0; i < s->icnt; i++) {
+            FbIns* x = &s->ir[i];
+            int32_t op = x->op;
+            if (op == FB_NOP) continue;
+            if (op == FB_LBL || op == FB_JMP || op == FB_RET) {
+                memset(isc, 0, sizeof(isc));
+                for (int r = 0; r < 128; r++) al[r] = r;
+                continue;
+            }
+            if (op == FB_BRZ) {
+                if (x->a >= 0 && x->a < 128 && al[x->a] != x->a) { x->a = al[x->a]; ch++; }
+                if (x->a >= 0 && x->a < 128 && isc[x->a]) { x->op = (cv[x->a] == 0) ? FB_JMP : FB_NOP; ch++; }
+                memset(isc, 0, sizeof(isc));
+                for (int r = 0; r < 128; r++) al[r] = r;
+                continue;
+            }
+            if (op == FB_CALL) {
+                memset(isc, 0, sizeof(isc));
+                for (int r = 0; r < 128; r++) al[r] = r;
+                continue;
+            }
+            if (op == FB_ARG || op == FB_SAYI || op == FB_SAYS) {
+                if (x->a >= 0 && x->a < 128 && al[x->a] != x->a) { x->a = al[x->a]; ch++; }
+                continue;
+            }
+            if (op == FB_STW || op == FB_STB) {
+                if (x->a >= 0 && x->a < 128 && al[x->a] != x->a) { x->a = al[x->a]; ch++; }
+                if (x->b >= 0 && x->b < 128 && al[x->b] != x->b) { x->b = al[x->b]; ch++; }
+                if (x->d >= 0 && x->d < 128 && al[x->d] != x->d) { x->d = al[x->d]; ch++; }
+                continue;
+            }
+            if (op == FB_MOV || op == FB_NEG || op == FB_NOT || op == FB_ALLOC || op == FB_LDW || op == FB_LDB || (op >= FB_ADD && op <= FB_CMP)) {
+                if (x->a >= 0 && x->a < 128 && al[x->a] != x->a) { x->a = al[x->a]; ch++; }
+            }
+            if (op == FB_LDW || op == FB_LDB || (op >= FB_ADD && op <= FB_CMP && op != FB_NEG && op != FB_NOT)) {
+                if (x->b >= 0 && x->b < 128 && al[x->b] != x->b) { x->b = al[x->b]; ch++; }
+            }
+            int32_t d = x->d, a = x->a, b = x->b;
+            if (d >= 0 && d < 128) {
+                for (int r = 0; r < 128; r++) if (al[r] == d) al[r] = r;
+                al[d] = d;
+            }
+            if (op == FB_IMM && d >= 0 && d < 128) {
+                int64_t iv = imm_in_a ? (int64_t)x->a : (int64_t)x->ex;
+                if (bits <= 32) iv = (int64_t)(int32_t)(uint32_t)iv;
+                isc[d] = 1; cv[d] = iv; continue;
+            }
+            if (op == FB_LDW || op == FB_LDB || op == FB_ALLOC || op == FB_STR) {
+                if (d >= 0 && d < 128) isc[d] = 0;
+                continue;
+            }
+            if (op == FB_MOV && d >= 0 && d < 128 && a >= 0 && a < 128) {
+                if (a == d) { x->op = FB_NOP; ch++; continue; }
+                if (isc[a]) {
+                    x->op = FB_IMM; x->b = 0;
+                    if (imm_in_a) { x->a = (int32_t)cv[a]; x->ex = 0; } else { x->a = 0; x->ex = (int32_t)cv[a]; }
+                    isc[d] = 1; cv[d] = cv[a]; ch++; continue;
+                }
+                al[d] = a; isc[d] = 0; continue;
+            }
+            if ((op == FB_NEG || op == FB_NOT) && d >= 0 && d < 128 && a >= 0 && a < 128) {
+                if (isc[a]) {
+                    int64_t rv = (op == FB_NEG) ? (-(int64_t)cv[a]) : (cv[a] == 0 ? 1 : 0);
+                    if (bits <= 32) rv = (int64_t)(int32_t)(uint32_t)rv;
+                    x->op = FB_IMM; x->b = 0;
+                    if (imm_in_a) { x->a = (int32_t)rv; x->ex = 0; } else { x->a = 0; x->ex = (int32_t)rv; }
+                    isc[d] = 1; cv[d] = rv; ch++; continue;
+                }
+                isc[d] = 0; continue;
+            }
+            if (op >= FB_ADD && op <= FB_CMP && d >= 0 && d < 128 && a >= 0 && a < 128 && b >= 0 && b < 128) {
+                if (isc[a] && isc[b]) {
+                    int64_t va = cv[a], vb = cv[b], rv = 0;
+                    uint32_t sm = (bits <= 32) ? 31u : 63u;
+                    if (op == FB_ADD) rv = va + vb;
+                    else if (op == FB_SUB) rv = va - vb;
+                    else if (op == FB_MUL) rv = va * vb;
+                    else if (op == FB_DIV) rv = (vb && !(va == INT32_MIN && vb == -1)) ? (va / vb) : 0;
+                    else if (op == FB_MOD) rv = (vb && !(va == INT32_MIN && vb == -1)) ? (va % vb) : 0;
+                    else if (op == FB_SHL) rv = (int64_t)((uint64_t)va << ((uint32_t)vb & sm));
+                    else if (op == FB_SHR) rv = va >> ((uint32_t)vb & sm);
+                    else if (op == FB_AND) rv = va & vb;
+                    else if (op == FB_OR)  rv = va | vb;
+                    else if (op == FB_XOR) rv = va ^ vb;
+                    else if (op == FB_CMP) {
+                        if (x->ex == 0) rv = (va == vb); else if (x->ex == 1) rv = (va != vb);
+                        else if (x->ex == 2) rv = (va < vb); else if (x->ex == 3) rv = (va <= vb);
+                        else if (x->ex == 4) rv = (va > vb); else if (x->ex == 5) rv = (va >= vb);
+                    }
+                    if (bits <= 32 && op != FB_CMP) rv = (int64_t)(int32_t)(uint32_t)rv;
+                    if (rv >= INT32_MIN && rv <= INT32_MAX) {
+                        x->op = FB_IMM; x->b = 0;
+                        if (imm_in_a) { x->a = (int32_t)rv; x->ex = 0; } else { x->a = 0; x->ex = (int32_t)rv; }
+                        isc[d] = 1; cv[d] = rv; ch++; continue;
+                    }
+                }
+                if ((op == FB_ADD || op == FB_SUB || op == FB_OR || op == FB_XOR || op == FB_SHL || op == FB_SHR) && isc[b] && cv[b] == 0) { x->op = FB_MOV; x->b = 0; al[d] = a; isc[d] = 0; ch++; continue; }
+                if ((op == FB_ADD || op == FB_OR || op == FB_XOR) && isc[a] && cv[a] == 0) { x->op = FB_MOV; x->a = b; x->b = 0; al[d] = b; isc[d] = 0; ch++; continue; }
+                if ((op == FB_SUB || op == FB_XOR) && a == b) { x->op = FB_IMM; x->a = 0; x->b = 0; x->ex = 0; isc[d] = 1; cv[d] = 0; ch++; continue; }
+                if ((op == FB_AND || op == FB_OR) && a == b) { x->op = FB_MOV; x->b = 0; al[d] = a; isc[d] = 0; ch++; continue; }
+                if (op == FB_MUL && ((isc[a] && cv[a] == 0) || (isc[b] && cv[b] == 0))) { x->op = FB_IMM; x->a = 0; x->b = 0; x->ex = 0; isc[d] = 1; cv[d] = 0; ch++; continue; }
+                if (op == FB_MUL && isc[b] && cv[b] == 1) { x->op = FB_MOV; x->b = 0; al[d] = a; isc[d] = 0; ch++; continue; }
+                isc[d] = 0;
+            }
+        }
+        total += ch;
+        if (ch == 0) break;
+    }
+    return total;
+}
+
 static bool fb_gen_x64(FbState* s, const char* os_name, const char* out_path) {
     int is_uefi = (strcmp(os_name,"uefi")==0);
     int is_mac  = (strcmp(os_name,"macos")==0);
@@ -1089,7 +1209,7 @@ static bool fb_gen_mipsel(FbState* s, const char* out_path) {
                 if(in->op==FB_MUL){ByteBuf_u32_le(&c,0x01090018u);ByteBuf_u32_le(&c,0x00004012u);}
                 else if(in->op==FB_DIV){ByteBuf_u32_le(&c,0x0109001Au);ByteBuf_u32_le(&c,0x00004012u);}
                 else if(in->op==FB_MOD){ByteBuf_u32_le(&c,0x0109001Au);ByteBuf_u32_le(&c,0x00004010u);}
-                else {uint32_t fn_c=0x21u;if(in->op==FB_SUB)fn_c=0x23u;else if(in->op==FB_AND)fn_c=0x24u;else if(in->op==FB_OR)fn_c=0x25u;else if(in->op==FB_XOR)fn_c=0x26u;else if(in->op==FB_SHL)fn_c=0x04u;else if(in->op==FB_SHR)fn_c=0x07u;ByteBuf_u32_le(&c,(int64_t)((8u<<21)|(9u<<16)|(8u<<11)|fn_c));}
+                else if(in->op==FB_SHL||in->op==FB_SHR){uint32_t fn_c=(in->op==FB_SHL)?0x04u:0x07u;ByteBuf_u32_le(&c,(int64_t)((9u<<21)|(8u<<16)|(8u<<11)|fn_c));} else {uint32_t fn_c=0x21u;if(in->op==FB_SUB)fn_c=0x23u;else if(in->op==FB_AND)fn_c=0x24u;else if(in->op==FB_OR)fn_c=0x25u;else if(in->op==FB_XOR)fn_c=0x26u;ByteBuf_u32_le(&c,(int64_t)((8u<<21)|(9u<<16)|(8u<<11)|fn_c));}
                 ByteBuf_u32_le(&c,(int64_t)(0xAFA80000u|((uint32_t)(in->d*4)&0xFFFFu)));
             } else if(in->op==FB_CMP){
                 ByteBuf_u32_le(&c,(int64_t)(0x8FA80000u|((uint32_t)(in->a*4)&0xFFFFu)));
@@ -1101,7 +1221,7 @@ static bool fb_gen_mipsel(FbState* s, const char* out_path) {
                 else {ByteBuf_u32_le(&c,0x01094026u);ByteBuf_u32_le(&c,in->ex==0?0x2D080001u:0x0008402Bu);}
                 ByteBuf_u32_le(&c,(int64_t)(0xAFA80000u|((uint32_t)(in->d*4)&0xFFFFu)));
             } else if(in->op==FB_JMP){br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;ByteBuf_u32_le(&c,0x10000000u);ByteBuf_u32_le(&c,0);}
-            else if(in->op==FB_BRZ){ByteBuf_u32_le(&c,(int64_t)(0x8FA80000u|((uint32_t)(in->a*4)&0xFFFFu)));br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;ByteBuf_u32_le(&c,0x11000000u);ByteBuf_u32_le(&c,0);}
+            else if(in->op==FB_BRZ){ByteBuf_u32_le(&c,(int64_t)(0x8FA80000u|((uint32_t)(in->a*4)&0xFFFFu)));br_off[bc]=(int)c.len;br_lbl[bc++]=in->d;ByteBuf_u32_le(&c,0x11000000u|(8u<<21));ByteBuf_u32_le(&c,0);}
             else if(in->op==FB_ARG){if(in->d>=0&&in->d<4){args[in->d]=in->a;if(in->d+1>na)na=in->d+1;}}
             else if(in->op==FB_CALL){for(int ai=0;ai<na&&ai<4;ai++)ByteBuf_u32_le(&c,(int64_t)(0x8FA00000u|((uint32_t)(4+ai)<<16)|((uint32_t)(args[ai]*4)&0xFFFFu)));cl_off[cc]=(int)c.len;cl_fn[cc++]=in->a;ByteBuf_u32_le(&c,0x04110000u);ByteBuf_u32_le(&c,0);ByteBuf_u32_le(&c,(int64_t)(0xAFA20000u|((uint32_t)(in->d*4)&0xFFFFu)));na=0;}
             else if(in->op==FB_RET){ByteBuf_u32_le(&c,(int64_t)(0x8FA20000u|((uint32_t)(in->a*4)&0xFFFFu)));ByteBuf_u32_le(&c,0x00402021u);ByteBuf_u32_le(&c,(int64_t)(0x8FBF0000u|((uint32_t)(fsz-4)&0xFFFF)));ByteBuf_u32_le(&c,0x03E00008u);ByteBuf_u32_le(&c,(int64_t)(0x27BD0000u|((uint32_t)fsz&0xFFFF)));}
@@ -1187,7 +1307,9 @@ fn fb_compile_full(src_path: char*, out_path: char*, os_name: char*, arch: char*
     FbState st;
     if (!fb_build_ir(src_path, &st)) return 2;
     int rc = 2;
-    if (strcmp(arch,"riscv64")==0 || strcmp(arch,"rv64")==0)         { rc = fb_gen_riscv(&st, 1, out_path) ? 0 : 1; }
+    int _fb_bits = (strcmp(arch,"6502")==0||strcmp(arch,"z80")==0) ? 8 : ((strcmp(os_name,"dos")==0||strcmp(os_name,"freedos")==0||strcmp(os_name,"bios")==0) ? 16 : ((strcmp(arch,"x86")==0||strcmp(arch,"armv7")==0||strcmp(arch,"arm")==0||strcmp(arch,"ppc32")==0||strcmp(arch,"m68k")==0||strcmp(arch,"68020")==0||strcmp(arch,"mipsel")==0||strcmp(arch,"mips32")==0||strcmp(arch,"mips")==0||strcmp(arch,"riscv32")==0||strcmp(arch,"rv32")==0||strcmp(arch,"sh4")==0||strcmp(arch,"wasm32")==0||strcmp(os_name,"wasi")==0||strcmp(os_name,"beos")==0||strcmp(os_name,"amigaos")==0||strcmp(os_name,"atari")==0) ? 32 : 64));
+fb_opt_ir_ex(&st, 1, _fb_bits);
+if (strcmp(arch,"riscv64")==0 || strcmp(arch,"rv64")==0)         { rc = fb_gen_riscv(&st, 1, out_path) ? 0 : 1; }
     else if (strcmp(arch,"riscv32")==0 || strcmp(arch,"rv32")==0)    { rc = fb_gen_riscv(&st, 0, out_path) ? 0 : 1; }
     else if (strcmp(os_name,"wasi")==0 || strcmp(arch,"wasm32")==0) { rc = fb_gen_wasm(&st, out_path, 0) ? 0 : 1; }
     else if (strcmp(arch,"wasm64")==0)                               { rc = fb_gen_wasm(&st, out_path, 1) ? 0 : 1; }

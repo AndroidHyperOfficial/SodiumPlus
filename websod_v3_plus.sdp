@@ -1,0 +1,52 @@
+// WebSod 3.0: .wsodpkg dual-AEAD+SHA256 multi-asset bundle, monotonic cap attenuation,
+// UI themes, alpha-blended rounded-rect/progress primitives, rekey tool, event bus.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define WS3_MAX_ASSETS 64
+#define WS3_MAX_EVENTS 32
+typedef struct { uint32_t bg,surface,border,fg,muted,accent,danger,ok; } Ws3Theme;
+fn ws3_get_theme(n:char*)->Ws3Theme{
+if(n&&!strcmp(n,"light")){Ws3Theme t={0xFFFFFFFFu,0xFFF1F5F9u,0xFFCBD5E1u,0xFF0F172Au,0xFF64748Bu,0xFF0284C7u,0xFFDC2626u,0xFF16A34Au};return t;}
+if(n&&!strcmp(n,"cyber")){Ws3Theme t={0xFF090D16u,0xFF111827u,0xFF22D3EEu,0xFFE2E8F0u,0xFF94A3B8u,0xFFF43F5Eu,0xFFFB7185u,0xFF34D399u};return t;}
+Ws3Theme d={0xFF0F172Au,0xFF1E293Bu,0xFF334155u,0xFFF8FAFCu,0xFF94A3B8u,0xFF38BDF8u,0xFFEF4444u,0xFF22C55Eu};return d;}
+fn ws3_cap_attenuate(parent:uint32_t,req:uint32_t)->uint32_t{return parent&req;}
+fn ws3_fill_round_rect(fb:uint32_t*,fw:int32_t,fh:int32_t,rx:int32_t,ry:int32_t,rw:int32_t,rh:int32_t,rad:int32_t,col:uint32_t){
+if(!fb||rw<=0||rh<=0)return;if(rad<0)rad=0;if(rad*2>rw)rad=rw/2;if(rad*2>rh)rad=rh/2;
+int32_t x1=rx<0?0:rx,x2=rx+rw>fw?fw:rx+rw,y1=ry<0?0:ry,y2=ry+rh>fh?fh:ry+rh;
+for(int32_t y=y1;y<y2;y++)for(int32_t x=x1;x<x2;x++){int32_t lx=x-rx,ly=y-ry,cx=lx<rad?rad:(lx>=rw-rad?rw-rad-1:lx),cy=ly<rad?rad:(ly>=rh-rad?rh-rad-1:ly),dx=lx-cx,dy=ly-cy;if(dx*dx+dy*dy<=rad*rad)fb[y*fw+x]=wl_alpha_blend(fb[y*fw+x],col);}}
+fn ws3_draw_progress(fb:uint32_t*,fw:int32_t,fh:int32_t,x:int32_t,y:int32_t,w:int32_t,h:int32_t,pct:int32_t,t:Ws3Theme){
+if(pct<0)pct=0;if(pct>100)pct=100;ws3_fill_round_rect(fb,fw,fh,x,y,w,h,h/2,t.surface);int32_t fw2=(w*pct)/100;if(fw2>0)ws3_fill_round_rect(fb,fw,fh,x,y,fw2,h,h/2,t.accent);}
+typedef struct { char names[WS3_MAX_ASSETS][64]; uint32_t lens[WS3_MAX_ASSETS]; uint8_t hashes[WS3_MAX_ASSETS][32]; int32_t count; ByteBuf blob; } Ws3Pkg;
+fn ws3_pkg_add(p:Ws3Pkg*,nm:char*,d:uint8_t*,l:size_t)->bool{
+if(!p||!nm||!nm[0]||p->count>=WS3_MAX_ASSETS||l>(16u*1024u*1024u)||strstr(nm,"..")||strchr(nm,'/')||strchr(nm,'\\'))return false;
+int32_t i=p->count++;strncpy(p->names[i],nm,63);p->names[i][63]=0;p->lens[i]=(uint32_t)l;sdp_sha256(d,l,p->hashes[i]);
+uint8_t nl=(uint8_t)strlen(p->names[i]);ByteBuf_u8(&p->blob,nl);opt_bytebuf_append(&p->blob,(uint8_t*)p->names[i],nl);ByteBuf_u32_le(&p->blob,(int64_t)l);opt_bytebuf_append(&p->blob,p->hashes[i],32);opt_bytebuf_append(&p->blob,d,l);return true;}
+fn ws3_pkg_pack(p:Ws3Pkg*,out:char*,k64:uint8_t*,caps:uint32_t)->bool{
+if(!p||!out||!k64)return false;uint8_t n[12];if(!sdp_csprng(n,12))return false;return wsod_pack(out,WSOD_CIPHER_EXT512_CASCADE,caps,&p->blob,k64,n);}
+fn ws3_pkg_verify(inp:char*,k64:uint8_t*,oc:int32_t*)->bool{
+ByteBuf r;memset(&r,0,sizeof(r));uint32_t c=0,s=0;if(!wsod_unpack(inp,k64,&r,&c,&s))return false;
+int64_t o=0;int32_t cnt=0;bool ok=true;
+while(o<r.len){if(o+1>r.len){ok=false;break;}uint8_t nl=r.data[o++];if(o+nl+36>r.len){ok=false;break;}o+=nl;uint32_t al=wsod_ld32_le(r.data+o);o+=4;uint8_t* eh=r.data+o;o+=32;if(o+(int64_t)al>r.len){ok=false;break;}uint8_t gh[32];sdp_sha256(r.data+o,al,gh);if(!sdp_ct_eq(eh,gh,32)){ok=false;break;}o+=(int64_t)al;cnt++;}
+free(r.data);if(ok&&oc)*oc=cnt;return ok;}
+fn wsod3_rekey_file(inp:char*,old_hex:char*,out:char*,ns:uint32_t)->int{
+uint8_t ok_[64]={0};if(wsod_parse_hex(old_hex,ok_,64)<16)return 1;
+ByteBuf p;memset(&p,0,sizeof(p));uint32_t c=0,os=0;if(!wsod_unpack(inp,ok_,&p,&c,&os)){sdp_memzero_strict(ok_,64);return 1;}sdp_memzero_strict(ok_,64);
+uint8_t nk[64],n[12];if(!sdp_csprng(nk,64)||!sdp_csprng(n,12)){free(p.data);return 1;}
+uint32_t s=ns?ns:WSOD_CIPHER_EXT512_CASCADE;bool ok=wsod_pack(out,s,c,&p,nk,n);sdp_memzero_strict(p.data,(size_t)p.len);free(p.data);
+if(ok){int kb=s==WSOD_CIPHER_AES256_DEFAULT?32:64;printf("[wsod3-rekey] %s -> %s\nnew_key: ",inp,out);for(int i=0;i<kb;i++)printf("%02x",nk[i]);printf("\n");}
+sdp_memzero_strict(nk,64);return ok?0:1;}
+typedef struct { uint32_t k[WS3_MAX_EVENTS]; int64_t a[WS3_MAX_EVENTS]; int32_t h,t; } Ws3EvBus;
+fn ws3_ev_push(b:Ws3EvBus*,k:uint32_t,a:int64_t)->bool{int32_t nx=(b->t+1)%WS3_MAX_EVENTS;if(nx==b->h)return false;b->k[b->t]=k;b->a[b->t]=a;b->t=nx;return true;}
+fn ws3_ev_pop(b:Ws3EvBus*,ok:uint32_t*,oa:int64_t*)->bool{if(b->h==b->t)return false;*ok=b->k[b->h];*oa=b->a[b->h];b->h=(b->h+1)%WS3_MAX_EVENTS;return true;}
+fn wsod3_selftest(void)->int{
+bool ok=ws3_cap_attenuate(WSOD_CAP_CANVAS|WSOD_CAP_AUDIO,WSOD_CAP_CANVAS|WSOD_CAP_NET)==WSOD_CAP_CANVAS;
+uint32_t fb[32*16]={0};ws3_draw_progress(fb,32,16,2,4,28,8,75,ws3_get_theme("cyber"));ok=ok&&fb[8*32+10]!=0;
+Ws3Pkg pg;memset(&pg,0,sizeof(pg));pg.blob=ByteBuf_new(256);
+ok=ok&&ws3_pkg_add(&pg,"ui.ws",(uint8_t*)"title Hi",8)&&ws3_pkg_add(&pg,"a.sdp",(uint8_t*)"fn m()->i64\x7breturn 0;\x7d",22)&&!ws3_pkg_add(&pg,"../x",(uint8_t*)"z",1);
+uint8_t k64[64];sdp_csprng(k64,64);char tp[]="./.ws3_p_XXXXXX";int fd=mkstemp(tp);if(fd>=0)close(fd);int32_t na=0;
+ok=ok&&ws3_pkg_pack(&pg,tp,k64,WSOD_CAP_CANVAS)&&ws3_pkg_verify(tp,k64,&na)&&na==2;k64[0]^=1;ok=ok&&!ws3_pkg_verify(tp,k64,&na);
+remove(tp);free(pg.blob.data);Ws3EvBus eb;memset(&eb,0,sizeof(eb));uint32_t ek=0;int64_t ea=0;ok=ok&&ws3_ev_push(&eb,7u,42)&&ws3_ev_pop(&eb,&ek,&ea)&&ek==7u&&ea==42;
+printf("[websod-v3] %s (wsodpkg dual-AEAD+SHA256, cap-attenuation, themes, round-rect/progress, event-bus)\n",ok?"selftest OK":"FAIL");return ok?0:1;}

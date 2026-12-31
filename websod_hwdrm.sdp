@@ -64,9 +64,9 @@ fn hwdrm_open(path: char*, mk32: uint8_t*, now_u: uint64_t, dev_id: char*, ctr_p
     if (!path || !mk32 || !out) return WSOD_DRM_ERR_IO;
     if (req_hw && hwdrm_detect_tee(pkcs11) == WSOD_TEE_NONE) return WSOD_DRM_ERR_NO_HW;
     int fd = open(path, O_RDONLY|O_NOFOLLOW); if (fd < 0) return WSOD_DRM_ERR_IO;
-    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<68 || 0) { close(fd); return WSOD_DRM_ERR_IO; }
+    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<68 || st.st_size>(64L*1024L*1024L)) { close(fd); return WSOD_DRM_ERR_IO; }
     size_t sz=(size_t)st.st_size; uint8_t* raw=(uint8_t*)malloc(sz); if(!raw){close(fd);return WSOD_DRM_ERR_IO;}
-    if ((size_t)read(fd,raw,sz)!=sz) { sdp_memzero(raw,sz);free(raw);close(fd);return WSOD_DRM_ERR_IO; } close(fd);
+    if (!sdp_read_exact(fd,raw,sz)) { sdp_memzero(raw,sz);free(raw);close(fd);return WSOD_DRM_ERR_IO; } close(fd);
     if (memcmp(raw,"WDRM",4)!=0 || raw[4]!=2) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_AUTH; }
     size_t plen=sz-68u; uint8_t* nonce=raw+8; uint8_t cek[32]; const char* info="WebSod-WDRM-v2-CEK";
     if (!sdp_hkdf_sha256(nonce,12,mk32,32,(uint8_t*)info,strlen(info),cek,32)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_IO; }
@@ -76,7 +76,7 @@ fn hwdrm_open(path: char*, mk32: uint8_t*, now_u: uint64_t, dev_id: char*, ctr_p
     if ((nb && now_u<nb)||(na && now_u>na)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_TIME; }
     uint8_t ed[8]; uint8_t z8[8]={0}; hwdrm_device_tag(dev_id, ed);
     if (!sdp_ct_eq(raw+44,z8,8) && !sdp_ct_eq(raw+44,ed,8)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_DEVICE; }
-    if (ctr_p && ctr_p[0]) { if (ctr < wd_rd_ctr(ctr_p)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_ROLLBK; } wd_wr_ctr(ctr_p, ctr); }
+    if (ctr_p && ctr_p[0]) { if (ctr < wd_rd_ctr(ctr_p)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_ROLLBK; } if (!wd_wr_ctr(ctr_p, ctr)) { sdp_memzero(raw,sz);free(raw);return WSOD_DRM_ERR_IO; } }
     *out = ByteBuf_new((int64_t)plen + 1);
     for (size_t i = 0; i < plen; i++) ByteBuf_u8(out, raw[52+i]);
     sdp_memzero(raw,sz); free(raw); return WSOD_DRM_OK;
@@ -91,8 +91,8 @@ fn hwdrm_selftest(void) -> int {
     uint8_t mk[32]; for (int i=0;i<32;i++) mk[i]=(uint8_t)(i*9+1);
     WdrmPolicy p; memset(&p,0,sizeof(p)); p.not_before_unix=1700000000ULL; p.not_after_unix=1900000000ULL; p.min_counter=5ULL;
     hwdrm_device_tag("dev1", p.device_tag8); p.require_hw = true;
-    char f1[]="/tmp/.wd1_XXXXXX"; int d1=mkstemp(f1); if(d1<0)return 1; close(d1);
-    char fc[]="/tmp/.wdc_XXXXXX"; int dc=mkstemp(fc); if(dc<0){unlink(f1);return 1;} close(dc);
+    char f1[512]; int d1 = sdp_tmp_mkstemp("wd1", f1, sizeof(f1)); if (d1 < 0) { fprintf(stderr, "[websod-hwdrm] tmp1 fail\n"); return 1; } close(d1);
+    char fc[512]; int dc = sdp_tmp_mkstemp("wdc", fc, sizeof(fc)); if (dc < 0) { unlink(f1); fprintf(stderr, "[websod-hwdrm] tmp2 fail\n"); return 1; } close(dc);
     if (hwdrm_detect_tee("")==WSOD_TEE_NONE && hwdrm_seal(f1,(uint8_t*)"X",1,mk,&p,"")!=WSOD_DRM_ERR_NO_HW) { unlink(f1);unlink(fc);return 1; }
     p.require_hw = false;
     if (hwdrm_seal(f1,(uint8_t*)"SECRET",6,mk,&p,"") != WSOD_DRM_OK) { unlink(f1);unlink(fc);return 1; }

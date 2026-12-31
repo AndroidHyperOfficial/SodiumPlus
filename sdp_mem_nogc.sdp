@@ -85,7 +85,8 @@ typedef struct {
 
 fn sdp_pool_new(slot_sz:size_t, cap:size_t) -> SdpPool {
     if (slot_sz < sizeof(void*)) slot_sz = sizeof(void*);
-    slot_sz = (slot_sz + 7u) & ~7u;
+    if (slot_sz > SIZE_MAX - 7u) { SdpPool _ep = {0,0,0,0,0}; return _ep; }
+slot_sz = (slot_sz + 7u) & ~7u;
     uint8_t* b = (cap > 0 && cap <= SIZE_MAX / slot_sz) ? (uint8_t*)calloc(cap, slot_sz) : 0;
     void* head = 0;
     if (b) {
@@ -138,7 +139,7 @@ static uint64_t sdp_khash(const char* s, uint64_t seed) {
 }
 
 fn sdp_hm_new(init_cap:size_t) -> SdpHashMap {
-    size_t c = 64; while (c < init_cap) c <<= 1;
+    size_t c = 64; while (c < init_cap && c < (SIZE_MAX >> 1)) c <<= 1;
     uint64_t seed = 0x517CC1B727220A95ULL;
     (void)sdp_csprng((uint8_t*)&seed, 8);
     SdpHashMap m = { (SdpMapSlot*)calloc(c, sizeof(SdpMapSlot)), c, 0, 0, seed };
@@ -171,8 +172,8 @@ fn sdp_hm_set(m:SdpHashMap*, k:char*, v:char*) -> bool {
         if (sl->state == 0) {
             SdpMapSlot* dst = (first_t < m->cap) ? &m->slots[first_t] : sl;
             if (dst->state == 2) m->tombs--;
-            dst->k = strdup(k); dst->v = strdup(v ? v : ""); dst->h = h; dst->state = 1;
-            m->len++; return (dst->k && dst->v);
+            char* _nk = strdup(k); char* _nv = strdup(v ? v : ""); if (!_nk || !_nv) { free(_nk); free(_nv); return false; }
+            dst->k = _nk; dst->v = _nv; dst->h = h; dst->state = 1; m->len++; return true;
         }
         if (sl->state == 2 && first_t == m->cap) first_t = idx;
         else if (sl->state == 1 && sl->h == h && strcmp(sl->k, k) == 0) {

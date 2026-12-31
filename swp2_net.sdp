@@ -52,6 +52,7 @@ static int swp2n_parse_hex(const char* s, uint8_t* out, int max_b){ int n=0; whi
 
 static bool swp2n_load_psk(const char* p, uint8_t k[64]) {
     size_t rl = 0;
+    struct stat _kst; if (lstat(p, &_kst) != 0 || !S_ISREG(_kst.st_mode) || (_kst.st_mode & 0077) != 0) { fprintf(stderr, "[swp2] insecure key perm (chmod 600 %s)\n", p); return false; }
     uint8_t* raw = sdp_read_file_safe((char*)p, 4096, &rl);
     if (!raw) return false;
     bool ok = false;
@@ -181,7 +182,7 @@ static void swp2n_handle_client(int fd, const uint8_t psk[64], const uint8_t cse
     char full[PATH_MAX], can[PATH_MAX];
     int wn = snprintf(full, sizeof(full), "%s/%s", root, rel);
     int ff = -1;
-    if (wn > 0 && wn < PATH_MAX && rel[0] && !strstr(rel,"..") && !strchr(rel,'\\') && !strstr(rel,".swkey") &&
+    if (wn > 0 && wn < PATH_MAX && rel[0] && rel[0]!='.' && !strstr(rel,"/.") && !strstr(rel,"..") && !strchr(rel,'\\') && !strstr(rel,".swkey") && !strstr(rel,".pem") && !strstr(rel,".key") && !strstr(rel,".jks") && !strstr(rel,".env") &&
         realpath(full, can) && !strncmp(can, root, rl) && (can[rl]=='/' || can[rl]==0)) {
         ff = open(can, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     }
@@ -271,7 +272,7 @@ fn swp2_net_fetch(host:char*, port:int, key_path:char*, remote_path:char*, out_p
     if (!dk) { swp2_session_wipe(&se); close(fd); return 1; }
 
     ByteBuf rf = ByteBuf_new(256);
-    swp2_seal(&se, 1, (uint8_t*)remote_path, strlen(remote_path), &rf);
+    if (!swp2_seal(&se, 1, (uint8_t*)remote_path, strlen(remote_path), &rf)) { free(rf.data); swp2_session_wipe(&se); close(fd); return 1; }
     uint8_t rl[4] = {(uint8_t)rf.len,(uint8_t)(rf.len>>8),(uint8_t)(rf.len>>16),(uint8_t)(rf.len>>24)};
     bool sok = swp2n_send_all(fd, rl, 4) && swp2n_send_all(fd, rf.data, (size_t)rf.len) && swp2_commit_tx(&se);
     free(rf.data);

@@ -388,8 +388,8 @@ fn sl_optimize(c:SlCtx*) -> int {
                     int64_t a = cv[ra], b = cv[rb], r = 0;
                     if (x->op == IR_ADD) r = a + b; else if (x->op == IR_SUB) r = a - b;
                     else if (x->op == IR_MUL) r = a * b;
-                    else if (x->op == IR_DIV) r = b ? a / b : 0;
-                    else if (x->op == IR_MOD) r = b ? a % b : 0;
+                    else if (x->op == IR_DIV) r = (b && !(a == INT64_MIN && b == -1)) ? a / b : 0;
+                    else if (x->op == IR_MOD) r = (b && !(a == INT64_MIN && b == -1)) ? a % b : 0;
                     else if (x->op == IR_SHL) r = (int64_t)((uint64_t)a << (b & 63));
                     else if (x->op == IR_SHR) r = a >> (b & 63);
                     else if (x->op == IR_AND) r = a & b; else if (x->op == IR_OR) r = a | b;

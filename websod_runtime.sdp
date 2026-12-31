@@ -72,8 +72,8 @@ fn wsod_vm_exec(code: uint32_t*, n_insns: int64_t, caps: uint32_t, gas_limit: ui
         else if (op == 0x16u) regs[a] = regs[b] & regs[c];
         else if (op == 0x17u) regs[a] = regs[b] | regs[c];
         else if (op == 0x18u) regs[a] = regs[b] ^ regs[c];
-        else if (op == 0x19u) regs[a] = regs[b] << (regs[c] & 31);
-        else if (op == 0x1Au) regs[a] = regs[b] >> (regs[c] & 31);
+        else if (op == 0x19u) regs[a] = (int64_t)((uint64_t)regs[b] << (regs[c] & 63));
+        else if (op == 0x1Au) regs[a] = regs[b] >> (regs[c] & 63);
         else if (op == 0x1Cu) regs[a] = 0 - regs[b];
         else if (op == 0x20u) { if (regs[b] < regs[c]) regs[a] = 1; else regs[a] = 0; }
         else if (op == 0x21u) { if (regs[b] == regs[c]) regs[a] = 1; else regs[a] = 0; }
@@ -179,7 +179,9 @@ fn wsod_render_payload(buf: uint8_t*, len: int64_t, caps: uint32_t, gas_limit: u
         if (kind == WSOD_NODE_CODE) {
             if ((tlen % 4u) != 0u) return 1;
             int64_t ni = (int64_t)(tlen / 4u);
-            uint32_t* code = (uint32_t*)malloc((size_t)tlen + 4);
+            if (tlen > (16u * 1024u * 1024u)) return 1;
+uint32_t* code = (uint32_t*)malloc((size_t)tlen + 4);
+if (!code) return 1;
             if (!code) return 1;
             for (int64_t k = 0; k < ni; k++) code[k] = wsod_ld32_le(data + k * 4);
             int64_t rv = 0;

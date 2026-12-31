@@ -1,0 +1,47 @@
+// SodiumPlus 3.0 Toolchain: doctor, audit, bench-crypto, matrix-test, build-cached, selftest-all
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+char* sdp_host_arch(void);
+bool compile_sdp_file(char* input_path,char* output_bin,char* target_arch,bool check_only,bool test_mode);
+fn sdp_v3_doctor(void)->int{
+printf("=== SodiumPlus 3.0 Doctor ===\n  arch: %s | clang:%s gcc:%s git:%s objdump:%s apksigner:%s\n  OpenSSL EVP:%s (ML-KEM-1024=%s) | TLS1.3:%s\n",
+sdp_host_arch(),sdp_has_executable("clang")?"OK":"no",sdp_has_executable("gcc")?"OK":"no",sdp_has_executable("git")?"OK":"no",
+sdp_has_executable("objdump")?"OK":"opt",sdp_has_executable("apksigner")?"OK":"opt",
+sdp_evp_ready()?"OK":"no",g_sdp_evp.has_mlkem?"yes":"openssl<3.5",wtls_init()?"OK":"no");return 0;}
+fn sdp_v3_audit_file(path:char*)->int{
+FILE* f=fopen(path,"r");if(!f)return 1;char ln[1024];int n=0,c=0;
+while(fgets(ln,sizeof(ln),f)){n++;if(strstr(ln,"system(")||strstr(ln,"popen(")||strstr(ln,"gets(")||strstr(ln,"vfork(")||strstr(ln,"strcpy(")||strstr(ln,"strcat(")){printf("%s:%d: [SEC-WARN] %s",path,n,ln);c++;}}
+fclose(f);printf("[audit] %s: %d finding(s)\n",path,c);return 0;}
+fn sdp_v3_bench_crypto(void)->int{
+size_t sz=1024u*1024u;uint8_t* b=(uint8_t*)malloc(sz);uint8_t* o=(uint8_t*)malloc(sz);uint8_t k[32],n[12],t[16],d[32];
+if(!b||!o){free(b);free(o);return 1;}memset(b,0xA5,sz);sdp_csprng(k,32);sdp_csprng(n,12);
+int64_t t0=time_now_ms();for(int i=0;i<8;i++)sdp_sha256(b,sz,d);int64_t dt=time_now_ms()-t0;if(dt<1)dt=1;
+printf("[bench] SHA-256 (sw):      %.1f MB/s\n",8000.0/(double)dt);
+if(sdp_evp_ready()){
+t0=time_now_ms();for(int i=0;i<16;i++)sdp_aead_seal_ct(false,k,n,(uint8_t*)"A",1,b,sz,o,t);dt=time_now_ms()-t0;if(dt<1)dt=1;
+printf("[bench] AES-256-GCM (EVP): %.1f MB/s\n",16000.0/(double)dt);
+t0=time_now_ms();for(int i=0;i<16;i++)sdp_aead_seal_ct(true,k,n,(uint8_t*)"A",1,b,sz,o,t);dt=time_now_ms()-t0;if(dt<1)dt=1;
+printf("[bench] ChaCha20-Poly1305: %.1f MB/s\n",16000.0/(double)dt);}
+t0=time_now_ms();uint64_t lv=opt_lcg64_pow(1ULL,1664525ULL,1013904223ULL,50000000000ULL);dt=time_now_ms()-t0;
+printf("[bench] LCG64 50B O(logN): %lld ms (0x%llx)\n",(long long)dt,(unsigned long long)lv);free(b);free(o);return 0;}
+fn sdp_v3_matrix_test(void)->int{
+int fl=ne_all_arch_selftest(),op=0;const char* os[10]={"freebsd","openbsd","netbsd","dragonfly","haiku","beos","amigaos","atari","uefi","dos"};
+FILE* sf=fopen("./.sdp_mtx_s.sdp","w");if(!sf)return 1;fputs("fn main() -> i64 \x7b return 42; \x7d\n",sf);fclose(sf);
+for(int i=0;i<10;i++){char ob[64];snprintf(ob,64,"./.sdp_m_%s.bin",os[i]);if(fb_compile_full("./.sdp_mtx_s.sdp",ob,(char*)os[i],"x64")==0&&file_exists(ob)){op++;remove(ob);}else fl++;}
+remove("./.sdp_mtx_s.sdp");printf("[matrix-test] OS full-IR emitters: %d/10 OK\n",op);return fl?1:0;}
+fn sdp_v3_build_cached(src:char*,out:char*,arch:char*)->int{
+size_t sl=0;uint8_t* raw=sdp_read_file_safe(src,8u*1024u*1024u,&sl);if(!raw)return 1;uint8_t dg[32];sdp_sha256(raw,sl,dg);free(raw);
+mkdir(".sdp_cache",0700);char hx[65];const char* d="0123456789abcdef";for(int i=0;i<32;i++){hx[i*2]=d[dg[i]>>4];hx[i*2+1]=d[dg[i]&15];}hx[64]=0;
+char cp[256];snprintf(cp,256,".sdp_cache/%s_%s",hx,arch);
+if(file_exists(cp)){size_t bl=0;uint8_t* bn=sdp_read_file_safe(cp,64u*1024u*1024u,&bl);if(bn&&sdp_write_file_atomic(out,bn,bl,0755)){free(bn);printf("[cache HIT] %s\n",out);return 0;}free(bn);}
+int rc=compile_sdp_file(src,out,arch,false,false)?0:1;
+if(rc==0){size_t bl=0;uint8_t* bn=sdp_read_file_safe(out,64u*1024u*1024u,&bl);if(bn){sdp_write_file_atomic(cp,bn,bl,0700);free(bn);}}return rc;}
+int64_t ws4_selftest(void); int64_t swp4_selftest(void); int64_t hyper_selftest(void); int64_t sdp_v4_selftest(void);
+fn sdp_v3_selftest_all(void)->int{
+int f=0;f+=sdp_crypto_selftest()+sdp_lang_selftest()+ne_selftest()+ne_all_arch_selftest()+wsod_self_test()+wsod_sandbox_selftest()+waud_selftest()+wl_libs_selftest()+hwdrm_selftest()+json_selftest()+wtls_selftest()+swp_selftest()+swp2_selftest()+swp2_plus_selftest()+swp2_net_selftest()+swp3_e2ee_selftest()+wvm2_selftest()+wsod3_selftest()+opt_max_selftest()+sdp_ndk_selftest()+ws4_selftest()+swp4_selftest()+hyper_selftest()+sdp_v4_selftest();
+printf("\n=== SELFTEST-ALL: %s (%d fail) ===\n",f?"FAILED":"ALL 24 SUITES PASSED",f);return f?1:0;}

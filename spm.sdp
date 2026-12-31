@@ -15,7 +15,7 @@ static bool spm_valid_name(const char* s) {
 }
 
 static bool spm_valid_url(const char* s) {
-    if (!s || !s[0]) return false;
+if (!s || !sdp_url_is_https((char*)s)) return false;
     for (int i = 0; s[i]; i++) {
         char c = s[i];
         if (c == ';' || c == '|' || c == '&' || c == '$' || c == '`' || c == '"' || c == '\'' || c == '\n' || c == '\r' || c == ' ') return false;
@@ -83,7 +83,7 @@ static int spm_cmd_add(const char* name, const char* url) {
     mkdir("spm_modules", 0755);
     char dest[512]; snprintf(dest, sizeof(dest), "spm_modules/%s", name);
     if (!file_exists(dest)) {
-        char* av[7] = { "git", "clone", "--depth", "1", (char*)url, dest, NULL };
+        char* av[12] = { "git", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "clone", "--depth", "1", "--", (char*)url, dest, NULL };
         if (spm_exec_wait(av) != 0) { fprintf(stderr, "spm: git clone failed for %s\n", url); return 1; }
     }
     if (!file_exists("spm.toml")) {
@@ -138,8 +138,7 @@ static int spm_cmd_install(void) {
 static int spm_cmd_remove(const char* name) {
     if (!spm_valid_name(name)) { fprintf(stderr, "spm: invalid name\n"); return 1; }
     char dest[512]; snprintf(dest, sizeof(dest), "spm_modules/%s", name);
-    char* av[4] = { "rm", "-rf", dest, NULL };
-    spm_exec_wait(av);
+    sdp_rmdir_rf(dest);
     if (file_exists("spm.toml")) {
         FILE* f = fopen("spm.toml", "r");
         FILE* out = fopen(".spm.toml.tmp", "w");

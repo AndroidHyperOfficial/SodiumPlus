@@ -1,4 +1,6 @@
 // sdp_lsp2.sdp — Content-Length framed JSON-RPC 2.0 LSP server
+#include <stdbool.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

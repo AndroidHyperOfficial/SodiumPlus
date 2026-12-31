@@ -89,7 +89,7 @@ static bool swp2_ratchet(uint8_t kcc[32], uint8_t kaes[32], uint8_t th[64], uint
 }
 
 fn swp2_seal(s:Swp2Sess*, dir:uint8_t, pt:uint8_t*, rlen:size_t, out:ByteBuf*) -> bool {
-    if (!s || !s->active || !out || rlen > SWP2_MAX_PLAIN || s->tx_seq >= SWP2_REKEY_FRAMES) return false;
+    if (!s || !s->active || !out || rlen > SWP2_MAX_PLAIN) return false; if (s->tx_seq >= SWP2_REKEY_FRAMES) { if (!swp2_ratchet(s->k_tx_cc, s->k_tx_aes, s->tr_hash, s->tx_seq)) return false; }
     size_t plen = swp2_padme(rlen);
     uint8_t* buf = (uint8_t*)calloc(1, plen + 16);
     uint8_t* oct = (uint8_t*)malloc(plen + 16);

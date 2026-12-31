@@ -1,0 +1,154 @@
+// sdp_all_arch_opt.sdp — Universal Optimizer Core for ALL 16 CPUs / 19 OSes
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum UOptOp {
+    UOP_NOP=0, UOP_IMM=1, UOP_MOV=2, UOP_ADD=3, UOP_SUB=4, UOP_MUL=5,
+    UOP_DIV=6, UOP_MOD=7, UOP_SHL=8, UOP_SHR=9, UOP_AND=10, UOP_OR=11,
+    UOP_XOR=12, UOP_NEG=13, UOP_NOT=14, UOP_CMP=15
+};
+typedef struct { int32_t op, d, a, b, ex; int64_t imm; } UOptIns;
+typedef struct { int32_t id; char name[16]; int32_t bits, gpr_count; bool has_mul, has_div, has_shift_var, is_big_endian; } UArchDesc;
+
+fn uopt_arch_desc(arch:char*)->UArchDesc{
+    UArchDesc d = { 0, "x64", 64, 14, true, true, true, false };
+    if (!arch) return d;
+    if (!strcmp(arch,"arm64")||!strcmp(arch,"aarch64")) { d=(UArchDesc){1,"arm64",64,20,true,true,true,false}; return d; }
+    if (!strcmp(arch,"armv7")||!strcmp(arch,"armv8l")||!strcmp(arch,"armv6")) { d=(UArchDesc){2,"arm32",32,10,true,false,true,false}; return d; }
+    if (!strcmp(arch,"x86")||!strcmp(arch,"i386")||!strcmp(arch,"i686")) { d=(UArchDesc){3,"x86",32,6,true,true,true,false}; return d; }
+    if (!strcmp(arch,"ppc64")||!strcmp(arch,"ppc64le")) { d=(UArchDesc){4,"ppc64le",64,20,true,true,true,false}; return d; }
+    if (!strcmp(arch,"ppc32")||!strcmp(arch,"powerpc")) { d=(UArchDesc){5,"ppc32",32,18,true,true,true,true}; return d; }
+    if (!strcmp(arch,"m68k")||!strcmp(arch,"68020")) { d=(UArchDesc){6,"m68k",32,6,true,true,true,true}; return d; }
+    if (!strcmp(arch,"riscv64")||!strcmp(arch,"rv64")) { d=(UArchDesc){7,"rv64",64,20,true,true,true,false}; return d; }
+    if (!strcmp(arch,"riscv32")||!strcmp(arch,"rv32")) { d=(UArchDesc){8,"rv32",32,20,true,true,true,false}; return d; }
+    if (!strcmp(arch,"loongarch64")||!strcmp(arch,"la64")) { d=(UArchDesc){9,"la64",64,20,true,true,true,false}; return d; }
+    if (!strcmp(arch,"mipsel")||!strcmp(arch,"mips32")||!strcmp(arch,"mips")) { d=(UArchDesc){10,"mipsel",32,16,true,true,true,false}; return d; }
+    if (!strcmp(arch,"sparc64")) { d=(UArchDesc){11,"sparc64",64,16,true,true,true,true}; return d; }
+    if (!strcmp(arch,"sh4")) { d=(UArchDesc){12,"sh4",32,10,true,false,true,false}; return d; }
+    if (!strcmp(arch,"wasm32")||!strcmp(arch,"wasi")) { d=(UArchDesc){13,"wasm32",32,64,true,true,true,false}; return d; }
+    if (!strcmp(arch,"wasm64")) { d=(UArchDesc){14,"wasm64",64,64,true,true,true,false}; return d; }
+    if (!strcmp(arch,"x86_16")||!strcmp(arch,"dos")||!strcmp(arch,"bios")) { d=(UArchDesc){15,"x86_16",16,4,true,true,true,false}; return d; }
+    if (!strcmp(arch,"6502")) { d=(UArchDesc){16,"6502",8,1,false,false,false,false}; return d; }
+    if (!strcmp(arch,"z80"))  { d=(UArchDesc){17,"z80",8,4,false,false,false,false}; return d; }
+    return d;
+}
+
+static int64_t uopt_wrap(int64_t v, int32_t bits) {
+    if (bits >= 64) return v;
+    if (bits == 32) return (int64_t)(int32_t)(uint32_t)v;
+    if (bits == 16) return (int64_t)(int16_t)(uint16_t)v;
+    return (int64_t)(int8_t)(uint8_t)v;
+}
+
+static int64_t uopt_eval2(int32_t op, int64_t a, int64_t b, int32_t ex, int32_t bits) {
+    uint64_t ua = (uint64_t)uopt_wrap(a, bits);
+    uint32_t sh = (uint32_t)b & (uint32_t)(bits > 0 ? bits - 1 : 63);
+    int64_t r = 0;
+    if (op == UOP_ADD) r = a + b;
+    else if (op == UOP_SUB) r = a - b;
+    else if (op == UOP_MUL) r = a * b;
+    else if (op == UOP_DIV) r = (b && !(a == INT64_MIN && b == -1)) ? (a / b) : 0;
+    else if (op == UOP_MOD) r = (b && !(a == INT64_MIN && b == -1)) ? (a % b) : 0;
+    else if (op == UOP_SHL) r = (int64_t)(ua << sh);
+    else if (op == UOP_SHR) r = uopt_wrap(a, bits) >> sh;
+    else if (op == UOP_AND) r = a & b;
+    else if (op == UOP_OR)  r = a | b;
+    else if (op == UOP_XOR) r = a ^ b;
+    else if (op == UOP_CMP) {
+        int64_t wa = uopt_wrap(a, bits), wb = uopt_wrap(b, bits);
+        if (ex == 0) r = (wa == wb); else if (ex == 1) r = (wa != wb);
+        else if (ex == 2) r = (wa < wb); else if (ex == 3) r = (wa <= wb);
+        else if (ex == 4) r = (wa > wb); else if (ex == 5) r = (wa >= wb);
+        return r;
+    }
+    return uopt_wrap(r, bits);
+}
+
+static int32_t uopt_log2_exact(int64_t v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int32_t k = 0; while ((1LL << k) < v && k < 62) k++;
+    return ((1LL << k) == v) ? k : -1;
+}
+
+fn uopt_run_passes(ins:UOptIns*, n:int32_t, bits:int32_t)->int32_t{
+    if (!ins || n <= 0) return 0;
+    int32_t total = 0, max_r = 128;
+    int64_t cv[128]; uint8_t isc[128]; int32_t al[128];
+    for (int pass = 0; pass < 4; pass++) {
+        int32_t ch = 0;
+        memset(isc, 0, sizeof(isc));
+        for (int i = 0; i < max_r; i++) al[i] = i;
+        for (int32_t i = 0; i < n; i++) {
+            UOptIns* x = &ins[i];
+            if (x->op == UOP_NOP) continue;
+            int32_t d = x->d, a = x->a, b = x->b;
+            if (x->op >= UOP_MOV && x->op <= UOP_CMP) {
+                if (a >= 0 && a < max_r && al[a] != a) { x->a = al[a]; a = x->a; ch++; }
+                if (x->op >= UOP_ADD && x->op <= UOP_CMP && x->op != UOP_NEG && x->op != UOP_NOT) {
+                    if (b >= 0 && b < max_r && al[b] != b) { x->b = al[b]; b = x->b; ch++; }
+                }
+            }
+            if (d >= 0 && d < max_r) {
+                for (int j = 0; j < max_r; j++) if (al[j] == d) al[j] = j;
+                al[d] = d;
+            }
+            if (x->op == UOP_IMM && d >= 0 && d < max_r) { x->imm = uopt_wrap(x->imm, bits); isc[d] = 1; cv[d] = x->imm; continue; }
+            if (x->op == UOP_MOV && d >= 0 && d < max_r && a >= 0 && a < max_r) {
+                if (a == d) { x->op = UOP_NOP; ch++; continue; }
+                if (isc[a]) { x->op = UOP_IMM; x->imm = cv[a]; isc[d] = 1; cv[d] = cv[a]; ch++; continue; }
+                al[d] = a; isc[d] = 0; continue;
+            }
+            if ((x->op == UOP_NEG || x->op == UOP_NOT) && a >= 0 && a < max_r && d >= 0 && d < max_r) {
+                if (isc[a]) { int64_t r = (x->op == UOP_NEG) ? uopt_wrap(-cv[a], bits) : (cv[a] == 0 ? 1 : 0); x->op = UOP_IMM; x->imm = r; isc[d] = 1; cv[d] = r; ch++; continue; }
+                isc[d] = 0; continue;
+            }
+            if (x->op >= UOP_ADD && x->op <= UOP_CMP && d >= 0 && d < max_r && a >= 0 && a < max_r && b >= 0 && b < max_r) {
+                if (isc[a] && isc[b]) { int64_t r = uopt_eval2(x->op, cv[a], cv[b], x->ex, bits); x->op = UOP_IMM; x->imm = r; isc[d] = 1; cv[d] = r; ch++; continue; }
+                if ((x->op == UOP_ADD || x->op == UOP_SUB || x->op == UOP_OR || x->op == UOP_XOR || x->op == UOP_SHL || x->op == UOP_SHR) && isc[b] && cv[b] == 0) { x->op = UOP_MOV; x->a = a; al[d] = a; isc[d] = 0; ch++; continue; }
+                if ((x->op == UOP_ADD || x->op == UOP_OR || x->op == UOP_XOR) && isc[a] && cv[a] == 0) { x->op = UOP_MOV; x->a = b; al[d] = b; isc[d] = 0; ch++; continue; }
+                if ((x->op == UOP_SUB || x->op == UOP_XOR) && a == b) { x->op = UOP_IMM; x->imm = 0; isc[d] = 1; cv[d] = 0; ch++; continue; }
+                if ((x->op == UOP_AND || x->op == UOP_OR) && a == b) { x->op = UOP_MOV; x->a = a; al[d] = a; isc[d] = 0; ch++; continue; }
+                if (x->op == UOP_MUL && ((isc[a] && cv[a] == 0) || (isc[b] && cv[b] == 0))) { x->op = UOP_IMM; x->imm = 0; isc[d] = 1; cv[d] = 0; ch++; continue; }
+                if (x->op == UOP_MUL && isc[b] && cv[b] == 1) { x->op = UOP_MOV; x->a = a; al[d] = a; isc[d] = 0; ch++; continue; }
+                if (x->op == UOP_MUL && isc[b]) { int32_t sh = uopt_log2_exact(cv[b]); if (sh > 0 && sh < bits) { x->op = UOP_SHL; x->ex = sh; x->b = -1; ch++; } }
+                isc[d] = 0;
+            }
+        }
+        total += ch;
+        if (ch == 0) break;
+    }
+    return total;
+}
+
+fn uopt_all_arch_selftest(void)->int{
+    const char* archs[18] = {
+        "x64","arm64","armv7","x86","ppc64le","ppc32","m68k",
+        "riscv64","riscv32","loongarch64","mipsel","sparc64","sh4",
+        "wasm32","wasm64","x86_16","6502","z80"
+    };
+    bool ok = true;
+    for (int i = 0; i < 18; i++) {
+        UArchDesc ad = uopt_arch_desc((char*)archs[i]);
+        UOptIns p[7] = {
+            {UOP_IMM,0,0,0,0,10}, {UOP_IMM,1,0,0,0,32}, {UOP_ADD,2,0,1,0,0},
+            {UOP_MOV,3,2,0,0,0},  {UOP_XOR,4,2,2,0,0},  {UOP_IMM,5,0,0,0,8},
+            {UOP_MUL,6,7,5,0,0}
+        };
+        int32_t ch = uopt_run_passes(p, 7, ad.bits);
+        ok = ok && (ch >= 4) && (p[2].op == UOP_IMM && p[2].imm == 42)
+                && (p[3].op == UOP_IMM && p[3].imm == 42)
+                && (p[4].op == UOP_IMM && p[4].imm == 0)
+                && (ad.bits <= 8 || (p[6].op == UOP_SHL && p[6].ex == 3));
+        UOptIns m[4] = { {UOP_MOV,1,0,0,0,0}, {UOP_IMM,0,0,0,0,99}, {UOP_ADD,2,1,0,0,0}, {UOP_NOP,0,0,0,0,0} };
+        uopt_run_passes(m, 3, ad.bits);
+        ok = ok && (m[2].op == UOP_ADD && m[2].a == 1);
+    }
+    ok = ok && (uopt_eval2(UOP_DIV, INT64_MIN, -1, 0, 64) == 0) && (uopt_eval2(UOP_ADD, 127, 1, 0, 8) == -128);
+    printf("[all-arch-opt] %s (18/18 arch profiles: 8/16/32/64-bit fold, identity, strength-red, mut-safe copyprop)\n",
+           ok ? "selftest OK" : "FAIL");
+    return ok ? 0 : 1;
+}

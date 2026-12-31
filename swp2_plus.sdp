@@ -66,8 +66,9 @@ fn swp2_stream_decrypt_file(s:Swp2Sess*, dir:uint8_t, in_path:char*, out_path:ch
     if (!s || !s->active || !in_path || !out_path) return false;
     int ifd = open(in_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (ifd < 0) return false;
-    int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (ofd < 0) { close(ifd); return false; }
+    if (strlen(out_path) > 4000) { close(ifd); return false; }
+    char _otmp[4096]; snprintf(_otmp, sizeof(_otmp), "%s.dec.XXXXXX", out_path);
+    int ofd = mkstemp(_otmp); if (ofd < 0) { close(ifd); return false; } (void)fchmod(ofd, 0600);
     bool ok = true, got_eof = false;
     while (ok && !got_eof) {
         uint8_t l4[4];
@@ -91,7 +92,7 @@ fn swp2_stream_decrypt_file(s:Swp2Sess*, dir:uint8_t, in_path:char*, out_path:ch
         sdp_memzero_strict(pt.data, (size_t)pt.len); free(pt.data); free(fb);
     }
     close(ifd); if (fsync(ofd) != 0) ok = false; close(ofd);
-    if (!ok || !got_eof) { unlink(out_path); return false; } // fail closed on truncation!
+    if (!ok || !got_eof || rename(_otmp, out_path) != 0) { unlink(_otmp); return false; }
     return true;
 }
 

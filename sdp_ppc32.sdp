@@ -441,7 +441,7 @@ fn q_emit_soa_add(ctx: int, rd: int, rs: int, rc: int) {
 }
 
 fn q_emit_affine_log(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
-    q_emit_affine8(ctx, r_x, r_i, lim, a1, c1);
+q_emit_affine_true_log(ctx, r_x, r_i, lim, a1, c1);
 }
 
 fn q_emit_affine_true_log(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {

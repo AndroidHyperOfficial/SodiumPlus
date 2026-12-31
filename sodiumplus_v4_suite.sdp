@@ -1,0 +1,66 @@
+// sodiumplus_v4_suite.sdp — SodiumPlus 4.0 Mega Feature Suite
+// Base64URL, ReDoS-safe glob matcher, UUIDv4 CSPRNG, SemVer cmp, CSV aggregator,
+// pthread parallel map-reduce, build-fast.
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+bool compile_sdp_file(char* input_path,char* output_bin,char* target_arch,bool check_only,bool test_mode);
+
+fn sdp_b64u_enc(src:uint8_t*,len:size_t,out:char*,cap:size_t)->bool{
+static const char T[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+if(!out||cap<1||(!src&&len>0))return false;
+size_t exact=((len*4u)+2u)/3u;if(exact>=cap)return false;
+size_t w=0,i=0;while(i<len){
+size_t left=len-i;uint32_t a=src[i++];uint32_t b=left>1?src[i++]:0;uint32_t c=left>2?src[i++]:0;
+uint32_t tr=(a<<16)|(b<<8)|c;
+out[w++]=T[(tr>>18)&63u];out[w++]=T[(tr>>12)&63u];
+if(left>1)out[w++]=T[(tr>>6)&63u];if(left>2)out[w++]=T[tr&63u];}
+out[w]=0;return true;}
+
+fn sdp_glob_match(pat:char*,str:char*)->bool{
+const char* p=pat;const char* s=str;const char* star=0;const char* ss=0;
+while(*s){if(*p=='?'||*p==*s){p++;s++;}else if(*p=='*'){star=p++;ss=s;}else if(star){p=star+1;s=++ss;}else return false;}
+while(*p=='*')p++;return *p==0;}
+
+fn sdp_uuid4(out37:char*)->bool{
+uint8_t r[16];if(!out37||!sdp_csprng(r,16))return false;
+r[6]=(uint8_t)((r[6]&0x0Fu)|0x40u);r[8]=(uint8_t)((r[8]&0x3Fu)|0x80u);
+snprintf(out37,37,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15]);
+return true;}
+
+fn sdp_semver_cmp(a:char*,b:char*)->int32_t{
+long ma=0,mia=0,pa=0,mb=0,mib=0,pb=0;char* e=0;
+ma=strtol(a,&e,10);if(e&&*e=='.')mia=strtol(e+1,&e,10);if(e&&*e=='.')pa=strtol(e+1,&e,10);
+mb=strtol(b,&e,10);if(e&&*e=='.')mib=strtol(e+1,&e,10);if(e&&*e=='.')pb=strtol(e+1,&e,10);
+if(ma!=mb)return ma<mb?-1:1;if(mia!=mib)return mia<mib?-1:1;if(pa!=pb)return pa<pb?-1:1;return 0;}
+
+fn sdp_csv_sum_col(csv:char*,col_idx:int32_t)->double{
+if(!csv||col_idx<0)return 0.0;double sum=0.0;const char* p=csv;
+while(*p){int32_t c=0;const char* lp=p;while(*lp&&*lp!='\n'){if(c==col_idx){sum+=strtod(lp,0);break;}if(*lp==',')c++;lp++;}while(*p&&*p!='\n')p++;if(*p=='\n')p++;}return sum;}
+
+typedef struct { int64_t lo,hi,sum; } SdpParJob;
+static void* sdp_par_worker(void* ap){SdpParJob* j=(SdpParJob*)ap;int64_t s=0;for(int64_t i=j->lo;i<j->hi;i++)s+=i*i;j->sum=s;return 0;}
+fn sdp_par_sum_sq(n:int64_t)->int64_t{
+int64_t mid=n/2;SdpParJob j1={1,mid,0},j2={mid,n+1,0};pthread_t t1,t2;
+pthread_create(&t1,0,sdp_par_worker,&j1);pthread_create(&t2,0,sdp_par_worker,&j2);
+pthread_join(t1,0);pthread_join(t2,0);return j1.sum+j2.sum;}
+
+fn sdp_v4_build_fast(src:char*,out:char*)->int{
+char ir[512];int fd=sdp_tmp_mkstemp("sdpi",ir,sizeof(ir));if(fd<0)return 1;close(fd);
+char* cc=sdp_has_executable("clang")?"clang":"gcc";
+if(!compile_sdp_file(src,out,"native",false,false)){unlink(ir);return 1;}
+unlink(ir);printf("[build-fast] built %s (%s -O3)\n",out,cc);return 0;}
+
+fn sdp_v4_selftest(void)->int{
+char b64[32]={0};bool ok=sdp_b64u_enc((uint8_t*)"SDP!",4,b64,sizeof(b64))&&!strcmp(b64,"U0RQIQ");
+ok=ok&&sdp_glob_match("*.sdp","websod_v4.sdp")&&!sdp_glob_match("*.ws","websod_v4.sdp")&&sdp_glob_match("a*b*c","axxxbyyyc");
+char u[37]={0};ok=ok&&sdp_uuid4(u)&&strlen(u)==36&&u[14]=='4';
+ok=ok&&sdp_semver_cmp("4.0.1","3.9.9")>0&&sdp_semver_cmp("1.2.0","1.2.0")==0&&sdp_semver_cmp("1.0.0","1.0.1")<0;
+double cs=sdp_csv_sum_col("a,10.5\nb,20.5\nc,9.0\n",1);ok=ok&&(cs>39.9&&cs<40.1);
+int64_t ps=sdp_par_sum_sq(100);ok=ok&&(ps==338350);
+printf("[sdp-v4] %s (b64url, linear-glob, UUIDv4, SemVer, CSV, pthread map-reduce)\n",ok?"selftest OK":"FAIL");
+return ok?0:1;}

@@ -374,7 +374,7 @@ fn m_emit_soa_add(ctx: int, ad: int, asrc: int, dcnt: int) {
 }
 
 fn m_emit_affine_log(ctx: int, d_x: int, d_i: int, lim: int, a1: int, c1: int) {
-    m_emit_affine8(ctx, d_x, d_i, lim, a1, c1);
+    m_emit_affine_true_log(ctx, d_x, d_i, lim, a1, c1);
 }
 
 fn m_emit_affine_true_log(ctx: int, d_x: int, d_i: int, lim: int, a1: int, c1: int) {
@@ -391,8 +391,8 @@ fn m_emit_affine_true_log(ctx: int, d_x: int, d_i: int, lim: int, a1: int, c1: i
     m_movrr(ctx, 1, 3); m_muls(ctx, 3, 2); m_add(ctx, 3, 1); m_muls(ctx, 2, 2);
     let bj = m_bra_l(ctx, 0); m_patch_b(ctx, bj, lp);
     m_patch_b(ctx, skd, ctx[5]);
-    m_muls(ctx, d_x, 4); m_add(ctx, d_x, 5);
-    m_pop_d(ctx, 5); m_pop_d(ctx, 4); m_pop_d(ctx, 3); m_pop_d(ctx, 2);
+    m_muls(ctx, d_x, 4); m_add(ctx, d_x, 5); m_movrr(ctx, 0, d_x);
+    m_pop_d(ctx, 5); m_pop_d(ctx, 4); m_pop_d(ctx, 3); m_pop_d(ctx, 2); m_movrr(ctx, d_x, 0);
     m_movli(ctx, d_i, lim); m_patch_b(ctx, ska, ctx[5]);
 }
 fn m_emit_gf2_step(ctx: int, r: int, k1: int, k2: int, k3: int) { m_emit_xor_shl(ctx, r, k1); m_emit_xor_asr(ctx, r, k2); m_emit_xor_shl(ctx, r, k3); }

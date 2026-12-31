@@ -2,7 +2,7 @@
 // SodiumPlus & WebSod RFC 8259 JSON Parser & Serializer (depth cap 64, size cap 16MB)
 import websod;
 #define JSON_MAX_DEPTH 64
-#define JSON_MAX_BYTES SIZE_MAX
+#define JSON_MAX_BYTES (16u * 1024u * 1024u)
 #define WSOD_NODE_JSON 12u
 
 enum JsonKind { JSON_NULL, JSON_BOOL, JSON_NUMBER, JSON_STRING, JSON_ARRAY, JSON_OBJECT }
@@ -96,7 +96,7 @@ static JsonVal* j_num(JsonParser* p) {
     size_t nl = p->pos - st; if (nl > 64u) { j_err(p, "num too long"); return 0; }
     char nb[68]; memcpy(nb, p->src + st, nl); nb[nl] = 0;
     JsonVal* v = j_new(JSON_NUMBER); if (!v) { j_err(p, "oom"); return 0; }
-    v->nval = strtod(nb, 0); if (!isfinite(v->nval)) { free(v); j_err(p, "non-finite number"); return 0; } if (!flt) { v->is_int = true; v->ival = (int64_t)strtoll(nb, 0, 10); }
+    v->nval = strtod(nb, 0); if (!isfinite(v->nval)) { free(v); j_err(p, "non-finite number"); return 0; } if (!flt) { errno = 0; long long _iv = strtoll(nb, 0, 10); if (errno != ERANGE) { v->is_int = true; v->ival = (int64_t)_iv; } }
     return v;
 }
 static JsonVal* j_val(JsonParser* p, int d) {
@@ -196,7 +196,7 @@ fn json_cli(argc: int, argv: char**) -> int {
     if (argc >= 3 && (strcmp(argv[1],"validate")==0 || strcmp(argv[1],"fmt")==0 || (strcmp(argv[1],"get")==0 && argc>=4))) {
         Result r = file_read(argv[2]); if (!r.is_ok) return 1;
         JsonErr er; JsonVal* d = json_doc_parse(r.value, &er); free(r.value);
-        if (!d) { fprintf(stderr, "json %d:%d: %s\n", er.line, er.col, er.msg); return 1; }
+        if (!d) { fprintf(stderr, "json %lld:%lld: %s\n", (long long)er.line, (long long)er.col, er.msg); return 1; }
         if (strcmp(argv[1],"validate")==0) printf("VALID JSON: %s\n", argv[2]);
         else if (strcmp(argv[1],"fmt")==0) { String s=json_doc_stringify(d); printf("%s\n",s.data); free(s.data); }
         else { JsonVal* h=json_obj_get(d,argv[3]); if(!h){json_free(d);return 1;} String s=json_doc_stringify(h); printf("%s\n",s.data); free(s.data); }

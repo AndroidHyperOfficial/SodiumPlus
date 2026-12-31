@@ -183,8 +183,9 @@ fn rv_compile_file(src_path: char*, out_path: char*, is_64: bool) -> bool {
     return ok;
 }
 
+void rv_emit_affine_true_log(ByteBuf* b, int64_t rx, int64_t ri, int64_t lim, int64_t a1, int64_t c1);
 fn rv_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {
-    rv_emit_affine8(b, rx, ri, lim, a1, c1);
+rv_emit_affine_true_log(b, rx, ri, lim, a1, c1);
 }
 
 fn rv_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {

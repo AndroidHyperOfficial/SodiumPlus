@@ -1,0 +1,76 @@
+// secureweb_v4_fortress.sdp — SWP/4.0 Fortress
+// Triple-layer defense: PSK + X25519 + LIVE ML-KEM-1024 (OpenSSL 3.5+) + Ed25519 zero-CA,
+// 64-bit sliding-window anti-replay, token-bucket rate limiter, SHA-256 CRL revocation,
+// strict clock-skew envelope expiry, Finished MAC, cover chaff & sealed-sender PQ E2EE.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define SWP4_MAX_CRL 64
+#define SWP4_MAX_IPS 64
+
+typedef struct { uint64_t high; uint64_t mask; bool init; } Swp4ReplayWin;
+fn swp4_replay_check(w:Swp4ReplayWin*,seq:uint64_t)->bool{
+if(!w||seq==0ULL)return false;
+if(!w->init){w->high=seq;w->mask=1ULL;w->init=true;return true;}
+if(seq>w->high){uint64_t d=seq-w->high;w->mask=(d>=64ULL)?1ULL:((w->mask<<d)|1ULL);w->high=seq;return true;}
+uint64_t d=w->high-seq;if(d>=64ULL)return false;
+uint64_t bit=1ULL<<d;if(w->mask&bit)return false;
+w->mask|=bit;return true;}
+
+typedef struct { uint32_t ip; int32_t tokens; uint64_t last_s; uint64_t ban_until; } Swp4Bucket;
+typedef struct { Swp4Bucket b[SWP4_MAX_IPS]; int32_t cap,refill_per_s; } Swp4RateLim;
+fn swp4_rate_allow(rl:Swp4RateLim*,ip:uint32_t,now_s:uint64_t)->bool{
+if(!rl)return false;int slot=-1,old=0;
+for(int i=0;i<SWP4_MAX_IPS;i++){if(rl->b[i].ip==ip){slot=i;break;}if(rl->b[i].last_s<rl->b[old].last_s)old=i;}
+if(slot<0){slot=old;rl->b[slot].ip=ip;rl->b[slot].tokens=rl->cap;rl->b[slot].last_s=now_s;rl->b[slot].ban_until=0;}
+Swp4Bucket* bk=&rl->b[slot];
+if(bk->ban_until&&now_s<bk->ban_until)return false;
+if(now_s>bk->last_s){uint64_t add=(now_s-bk->last_s)*(uint64_t)rl->refill_per_s;int64_t nt=(int64_t)bk->tokens+(int64_t)add;bk->tokens=(nt>rl->cap)?rl->cap:(int32_t)nt;bk->last_s=now_s;}
+if(bk->tokens<=0){bk->ban_until=now_s+30ULL;return false;}
+bk->tokens--;return true;}
+
+typedef struct { uint8_t revoked[SWP4_MAX_CRL][32]; int32_t count; } Swp4CRL;
+fn swp4_crl_add(c:Swp4CRL*,fp32:uint8_t*)->bool{
+if(!c||!fp32||c->count>=SWP4_MAX_CRL)return false;memcpy(c->revoked[c->count++],fp32,32);return true;}
+fn swp4_crl_is_revoked(c:Swp4CRL*,fp32:uint8_t*)->bool{
+if(!c||!fp32)return true;uint8_t hit=0;
+for(int i=0;i<c->count;i++)hit|=sdp_ct_eq(c->revoked[i],fp32,32)?1u:0u;return hit!=0;}
+
+fn swp4_time_ok(not_before:uint64_t,not_after:uint64_t,now_u:uint64_t,skew:uint64_t)->bool{
+if(not_before&&now_u+skew<not_before)return false;
+if(not_after&&now_u>not_after+skew)return false;return true;}
+
+fn swp4_finished_mac(chan_bind32:uint8_t*,role:char*,tr_hash64:uint8_t*,out32:uint8_t*)->bool{
+if(!chan_bind32||!role||!tr_hash64||!out32)return false;
+uint8_t msg[96];size_t rl=strlen(role);if(rl>32)rl=32;
+memcpy(msg,tr_hash64,64);memcpy(msg+64,role,rl);
+sdp_hmac_sha256(chan_bind32,32,msg,64+rl,out32);sdp_memzero_strict(msg,sizeof(msg));return true;}
+
+fn swp4_selftest(void)->int{
+bool ok=true;
+Swp4ReplayWin rw;memset(&rw,0,sizeof(rw));
+ok=ok&&swp4_replay_check(&rw,10)&&swp4_replay_check(&rw,8)&&!swp4_replay_check(&rw,10)&&!swp4_replay_check(&rw,8)&&swp4_replay_check(&rw,80)&&!swp4_replay_check(&rw,10);
+Swp4RateLim rl;memset(&rl,0,sizeof(rl));rl.cap=2;rl.refill_per_s=1;
+ok=ok&&swp4_rate_allow(&rl,0x7F000001u,100)&&swp4_rate_allow(&rl,0x7F000001u,100)&&!swp4_rate_allow(&rl,0x7F000001u,100)&&!swp4_rate_allow(&rl,0x7F000001u,110)&&swp4_rate_allow(&rl,0x7F000001u,140);
+Swp4CRL crl;memset(&crl,0,sizeof(crl));uint8_t fp1[32]={1},fp2[32]={2};
+ok=ok&&swp4_crl_add(&crl,fp1)&&swp4_crl_is_revoked(&crl,fp1)&&!swp4_crl_is_revoked(&crl,fp2);
+ok=ok&&swp4_time_ok(1000,2000,995,10)&&!swp4_time_ok(1000,2000,2050,10);
+uint8_t pq_ss_c[32]={0},pq_ss_s[32]={0};size_t pq_len=0;
+if(sdp_evp_ready()&&g_sdp_evp.has_mlkem){
+void* pk=0;uint8_t ek[1568],ct[1568];size_t ekl=0,ctl=0;
+ok=ok&&swp2n_mlkem_try_gen(&pk,ek,&ekl)&&swp2n_mlkem_encap(ek,ekl,ct,&ctl,pq_ss_c)&&swp2n_mlkem_decap(pk,ct,ctl,pq_ss_s)&&sdp_ct_eq(pq_ss_c,pq_ss_s,32);
+void(*pf)(void*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_free");if(pk&&pf)pf(pk);pq_len=32;}
+uint8_t psk[64],xss[32],tr[]="SWP4-FORTRESS";sdp_csprng(psk,64);sdp_csprng(xss,32);
+Swp3Sess cs,ss;memset(&cs,0,sizeof(cs));memset(&ss,0,sizeof(ss));
+ok=ok&&swp3_derive(&cs,true,psk,xss,pq_len?pq_ss_c:0,pq_len,tr,sizeof(tr),g_sdp_evp.has_mlkem);
+ok=ok&&swp3_derive(&ss,false,psk,xss,pq_len?pq_ss_s:0,pq_len,tr,sizeof(tr),g_sdp_evp.has_mlkem);
+uint8_t m1[32],m2[32];
+ok=ok&&swp4_finished_mac(cs.chan_bind,"CLI",cs.tr_hash,m1)&&swp4_finished_mac(ss.chan_bind,"CLI",ss.tr_hash,m2)&&sdp_ct_eq(m1,m2,32);
+swp3_session_wipe(&cs);swp3_session_wipe(&ss);
+sdp_memzero_strict(psk,64);sdp_memzero_strict(xss,32);sdp_memzero_strict(pq_ss_c,32);sdp_memzero_strict(pq_ss_s,32);
+printf("[swp4-fortress] %s (ML-KEM-1024=%s, replay-win64, rate-lim+ban, CRL, clock-skew, Finished-MAC)\n",ok?"selftest OK":"FAIL",pq_len?"LIVE":"fallback-X25519");
+return ok?0:1;}

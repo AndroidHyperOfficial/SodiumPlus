@@ -42,7 +42,7 @@ static void sdp_crypto_init(void) {
     pthread_mutex_unlock(&g_sdp_cry_mu);
 }
 
-static uint32_t sdp_rr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+static uint32_t sdp_rr(uint32_t x, uint32_t n) { n &= 31u; return n ? ((x >> n) | (x << (32u - n))) : x; }
 
 struct SdpSha256Ctx {
     h: uint32_t[8],
@@ -120,7 +120,8 @@ fn sdp_hkdf_sha256(salt: uint8_t*, sl: size_t, ikm: uint8_t*, il: size_t, info: 
     if (!okm || ol == 0 || ol > 255u * 32u) return false;
     uint8_t zs[32] = {0}; uint8_t prk[32]; uint8_t t[32]; size_t tl = 0; size_t pos = 0; uint8_t ctr = 1;
     sdp_hmac_sha256((salt && sl > 0) ? salt : zs, (salt && sl > 0) ? sl : 32, ikm, il, prk);
-    uint8_t* m = (uint8_t*)malloc(32u + fl + 1u); if (!m) { sdp_memzero(prk, 32); return false; }
+    if (fl > SIZE_MAX - 33u) { sdp_memzero(prk, 32); return false; }
+uint8_t* m = (uint8_t*)malloc(32u + fl + 1u); if (!m) { sdp_memzero(prk, 32); return false; }
     while (pos < ol) {
         size_t ml = 0;
         if (tl > 0) { memcpy(m, t, tl); ml += tl; }

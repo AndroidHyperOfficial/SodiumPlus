@@ -12,8 +12,8 @@ import sdp_crypto;
 struct SwpSession { k_aes: uint8_t[32], k_cc: uint8_t[32], tx_seq: uint64_t, rx_seq: uint64_t, }
 
 static void swp_u64(uint8_t* p, uint64_t v) { for (int i=0;i<8;i++) p[i]=(uint8_t)(v>>(i*8)); }
-static void swp_sa(int fd, const uint8_t* d, size_t n) { size_t s=0; while(s<n){ssize_t r=send(fd,d+s,n-s,0);if(r<=0)break;s+=(size_t)r;} }
-static bool swp_ra(int fd, uint8_t* d, size_t n) { size_t g=0; while(g<n){ssize_t r=recv(fd,d+g,n-g,0);if(r<=0)return false;g+=(size_t)r;} return true; }
+static bool swp_sa(int fd, const uint8_t* d, size_t n) { size_t s=0; while(s<n){ssize_t r=send(fd,d+s,n-s,MSG_NOSIGNAL);if(r<0&&errno==EINTR)continue;if(r<=0)return false;s+=(size_t)r;} return true; }
+static bool swp_ra(int fd, uint8_t* d, size_t n) { size_t g=0; while(g<n){ssize_t r=recv(fd,d+g,n-g,0);if(r<0&&errno==EINTR)continue;if(r<=0)return false;g+=(size_t)r;} return true; }
 static void swp_tmo(int fd, int s) { struct timeval t; t.tv_sec=s; t.tv_usec=0; setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t)); setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&t,sizeof(t)); }
 static bool swp_safe(const char* r) {
     if (!r || !r[0] || r[0]=='.' || strstr(r,"..") || strchr(r,'\\') || strstr(r,".swkey") || strstr(r,".jks") || strstr(r,".key") || strstr(r,".pem")) return false;
@@ -21,7 +21,7 @@ static bool swp_safe(const char* r) {
     return true;
 }
 static bool swp_xgen(void** out, uint8_t pub[32]) {
-    void* h=dlopen("libcrypto.so.3",RTLD_LAZY); if(!h)h=dlopen("libcrypto.so",RTLD_LAZY); if(!h)return false;
+if(!sdp_evp_ready()||!g_sdp_evp.lib)return false; void* h=g_sdp_evp.lib;
     void*(*kg)(void*,const char*,const char*,...)=(void*(*)(void*,const char*,const char*,...))dlsym(h,"EVP_PKEY_Q_keygen");
     int(*gp)(const void*,unsigned char*,size_t*)=(int(*)(const void*,unsigned char*,size_t*))dlsym(h,"EVP_PKEY_get_raw_public_key");
     void(*pf)(void*)=(void(*)(void*))dlsym(h,"EVP_PKEY_free");
@@ -29,7 +29,7 @@ static bool swp_xgen(void** out, uint8_t pub[32]) {
     if(!pk||gp(pk,pub,&l)!=1||l!=32){if(pk&&pf)pf(pk);return false;} *out=pk; return true;
 }
 static bool swp_xder(void* my, const uint8_t peer[32], uint8_t ss[32]) {
-    void* h=dlopen("libcrypto.so.3",RTLD_LAZY); if(!h)h=dlopen("libcrypto.so",RTLD_LAZY); if(!h||!my)return false;
+if(!sdp_evp_ready()||!g_sdp_evp.lib||!my)return false; void* h=g_sdp_evp.lib;
     void*(*nr)(int,void*,const unsigned char*,size_t)=(void*(*)(int,void*,const unsigned char*,size_t))dlsym(h,"EVP_PKEY_new_raw_public_key");
     void*(*cn)(void*,void*)=(void*(*)(void*,void*))dlsym(h,"EVP_PKEY_CTX_new");
     int(*di)(void*)=(int(*)(void*))dlsym(h,"EVP_PKEY_derive_init");
@@ -43,7 +43,7 @@ static bool swp_xder(void* my, const uint8_t peer[32], uint8_t ss[32]) {
     if(cx)cf(cx); pf(pr); return ok;
 }
 static void swp_xfree(void* pk) {
-    if(!pk)return; void* h=dlopen("libcrypto.so.3",RTLD_LAZY); if(!h)h=dlopen("libcrypto.so",RTLD_LAZY); if(!h)return;
+if(!pk||!sdp_evp_ready()||!g_sdp_evp.lib)return; void* h=g_sdp_evp.lib;
     void(*pf)(void*)=(void(*)(void*))dlsym(h,"EVP_PKEY_free"); if(pf)pf(pk);
 }
 static void swp_kdf(SwpSession* s, const uint8_t* pin, const uint8_t* ec, const uint8_t* es, const uint8_t* nc, const uint8_t* ns, const uint8_t* ss) {
@@ -60,7 +60,7 @@ static void swp_ratchet(uint8_t* k, uint64_t seq) {
     sdp_hkdf_sha256(sb,8,k,32,(uint8_t*)inf,strlen(inf),nk,32); memcpy(k,nk,32); sdp_memzero(nk,32);
 }
 fn swp_seal_frame(s: SwpSession*, dir: uint8_t, pt: uint8_t*, len: int64_t, out: ByteBuf*) -> bool {
-    if(!s||!out||len<0||0)return false;
+    if(!s||!out||len<0||len>(4*1024*1024))return false;
     uint64_t sq=s->tx_seq++; uint8_t h[17]; h[0]='S';h[1]='W';h[2]='P';h[3]='1'; swp_u64(h+4,sq); h[12]=dir;
     h[13]=len&255;h[14]=(len>>8)&255;h[15]=(len>>16)&255;h[16]=(len>>24)&255;
     uint8_t n[12]={0}; swp_u64(n,sq); n[8]=dir; n[9]=0xA5u;
@@ -129,13 +129,13 @@ fn swp_serve(bs: char*, kp: char*) -> int {
     char root[PATH_MAX]; if(!realpath(".",root)){close(srv);sdp_memzero(pin,64);return 1;} size_t rl=strlen(root);
     printf("SWP/1.1 serving on %s:%d\n",host,port); fflush(stdout);
     while(1){
-        int fd=accept(srv,0,0); if(fd<0)break; swp_tmo(fd,5);
+        int fd=accept(srv,0,0); if(fd<0){if(errno==EINTR||errno==ECONNABORTED)continue;break;} swp_tmo(fd,5);
         uint8_t c1[64],ec[32]; if(!swp_ra(fd,c1,64)||memcmp(c1,"SWP1",4)!=0){close(fd);continue;}
         uint8_t tagc[4]={c1[0],c1[1],c1[2],c1[3]}; (void)tagc; memcpy(ec,c1+16,32);
         if(!wsod_aes_gcm_open(pin,32,c1+4,(uint8_t*)"SWP1-C1",7,ec,32,c1+48)){close(fd);continue;}
         uint8_t ns[12],es[32],ss[32],*ssp=0; void* spk=0;
         if(!rng_bytes(ns,12)){close(fd);continue;}
-        if(swp_xgen(&spk,es)){if(!swp_xder(spk,ec,ss)){swp_xfree(spk);close(fd);continue;}ssp=ss;swp_xfree(spk);}else if(!rng_bytes(es,32)){close(fd);continue;}
+        if(!swp_xgen(&spk,es)||!swp_xder(spk,ec,ss)){swp_xfree(spk);close(fd);continue;} ssp=ss; swp_xfree(spk);
         uint8_t s1[64],aad[19]; memcpy(s1,"SWP1",4); memcpy(s1+4,ns,12); memcpy(s1+16,es,32);
         memcpy(aad,"SWP1-S1",7); memcpy(aad+7,c1+4,12); wsod_aes_gcm_seal(pin,32,ns,aad,19,s1+16,32,s1+48); swp_sa(fd,s1,64);
         SwpSession se; swp_kdf(&se,pin,ec,es,c1+4,ns,ssp); sdp_memzero(ss,32);
@@ -171,7 +171,7 @@ fn swp_fetch(as: char*, kp: char*, req_p: char*) -> int {
     if(inet_pton(AF_INET,host,&a.sin_addr)!=1||connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){close(fd);sdp_memzero(pin,64);return 1;}
     uint8_t nc[12],ec[32],s1[64],es[32],aad[19],ss[32],*ssp=0; void* cpk=0; bool hx=false;
     if(!rng_bytes(nc,12)){close(fd);sdp_memzero(pin,64);return 1;}
-    if(swp_xgen(&cpk,ec))hx=true; else if(!rng_bytes(ec,32)){close(fd);sdp_memzero(pin,64);return 1;}
+    if(!swp_xgen(&cpk,ec)){close(fd);sdp_memzero(pin,64);return 1;} hx=true;
     uint8_t c1[64]; memcpy(c1,"SWP1",4); memcpy(c1+4,nc,12); memcpy(c1+16,ec,32);
     wsod_aes_gcm_seal(pin,32,nc,(uint8_t*)"SWP1-C1",7,c1+16,32,c1+48); swp_sa(fd,c1,64);
     if(!swp_ra(fd,s1,64)||memcmp(s1,"SWP1",4)!=0){swp_xfree(cpk);close(fd);sdp_memzero(pin,64);return 1;}
@@ -183,7 +183,7 @@ fn swp_fetch(as: char*, kp: char*, req_p: char*) -> int {
     uint8_t rl[4]={rf.len&255,(rf.len>>8)&255,(rf.len>>16)&255,(rf.len>>24)&255};
     swp_sa(fd,rl,4); swp_sa(fd,rf.data,(size_t)rf.len); free(rf.data);
     uint8_t fl[4]; if(!swp_ra(fd,fl,4)){sdp_memzero(&se,sizeof(se));close(fd);return 1;}
-    uint32_t fn=fl[0]|(fl[1]<<8)|(fl[2]<<16)|(fl[3]<<24); if(fn<33||0){sdp_memzero(&se,sizeof(se));close(fd);return 1;}
+    uint32_t fn=fl[0]|(fl[1]<<8)|(fl[2]<<16)|(fl[3]<<24); if(fn<33||fn>(4*1024*1024+64)){sdp_memzero(&se,sizeof(se));close(fd);return 1;}
     uint8_t* fb=(uint8_t*)malloc(fn); if(!fb||!swp_ra(fd,fb,fn)){free(fb);sdp_memzero(&se,sizeof(se));close(fd);return 1;}
     ByteBuf pt=ByteBuf_new(fn); bool ok=swp_open_frame(&se,2,fb,fn,&pt); free(fb); close(fd); sdp_memzero(&se,sizeof(se));
     if(ok) fwrite(pt.data,1,(size_t)pt.len,stdout); free(pt.data); return ok?0:1;

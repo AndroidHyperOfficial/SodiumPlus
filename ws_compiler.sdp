@@ -405,7 +405,7 @@ fn wsc_compile_and_render(in_ws: char*, out_img: char*, out_wsod: char*, fw_in: 
 
     const char* pfx = getenv("PREFIX");
     char wdl_p[512];
-    if (pfx && pfx[0]) snprintf(wdl_p, sizeof(wdl_p), "%s/tmp/.ws_dl.wdl", pfx);
+    if (pfx && pfx[0]) snprintf(wdl_p, sizeof(wdl_p), "%s/tmp/.ws_dl_XXXXXX", pfx);
     else snprintf(wdl_p, sizeof(wdl_p), "/tmp/.ws_dl_XXXXXX"); int _wf = mkstemp(wdl_p); if (_wf >= 0) close(_wf);
     FILE* wdl = fopen(wdl_p, "w");
     if (!wdl) { strcpy(wdl_p, "./.ws_dl.wdl"); wdl = fopen(wdl_p, "w"); }

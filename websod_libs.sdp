@@ -101,12 +101,12 @@ fn wl_rle_decode(src: uint8_t*, len: int64_t, out: ByteBuf*) {
 fn wl_image_insert(ast: ByteBuf*, img_path: char*) -> bool {
     FILE* f = fopen(img_path, "rb"); if (!f) return false;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || 0) { fclose(f); return false; }
+    if (sz <= 0 || sz > (32L * 1024L * 1024L)) { fclose(f); return false; }
     uint8_t* raw = (uint8_t*)malloc((size_t)sz); if (!raw) { fclose(f); return false; }
     fread(raw, 1, (size_t)sz, f); fclose(f);
     ByteBuf_u8(ast, (int64_t)WSOD_NODE_IMAGE);
     ByteBuf_u32_le(ast, 0); ByteBuf_u32_le(ast, 0); ByteBuf_u32_le(ast, (int64_t)sz);
-    for (long i = 0; i < sz; i++) ByteBuf_u8(ast, (int64_t)raw[i]);
+    ByteBuf_ensure(ast, (int64_t)sz); memcpy(ast->data + ast->len, raw, (size_t)sz); ast->len += (int64_t)sz;
     free(raw);
     return true;
 }
@@ -116,7 +116,7 @@ fn wl_shell_exec(caps: uint32_t, cmd: char*) -> int {
     if ((caps & WSOD_CAP_SHELL) == 0u) { fprintf(stderr, "[wsod-shell] denied: missing WSOD_CAP_SHELL\n"); return -1; }
     if (!cmd) return -1;
     if (strcmp(cmd, "uname") == 0 || strcmp(cmd, "pwd") == 0 || strcmp(cmd, "date") == 0 || strcmp(cmd, "ls") == 0) {
-        return system(cmd);
+        char* _av[2] = { cmd, 0 }; return sdp_exec_argv(_av, 0);
     }
     fprintf(stderr, "[wsod-shell] blocked command '%s' (not in allowlist)\n", cmd);
     return -2;

@@ -398,6 +398,7 @@ fn nvm_save_cache(path: char*, prog: NvmProgram*, src_hash: int64_t) -> bool {
 fn nvm_load_cache(path: char*, prog: NvmProgram*) -> bool {
     FILE* f=fopen(path,"rb"); if(!f)return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
     uint8_t* raw=(uint8_t*)malloc((size_t)sz); fread(raw,1,(size_t)sz,f); fclose(f);
+    if (sz < 24) { free(raw); return false; }
     ByteBuf b=ByteBuf_from_raw((int64_t)raw,(int64_t)sz);
     if (ByteBuf_get_u32_le(&b,0)!=(int64_t)0x434D564E){free(raw);return false;}
     int64_t cur_arch_se=1;

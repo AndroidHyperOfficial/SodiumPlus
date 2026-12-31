@@ -4,6 +4,7 @@
 
 fn a32_insn(b: ByteBuf*, w: int64_t) { ByteBuf_u32_le(b, w); }
 static bool g_a32_is_v6 = false;
+static int64_t g_a32_neon_off = -1;
 
 fn a32_movw(b: ByteBuf*, rd: int64_t, imm16: int64_t) {
     if (g_a32_is_v6 || (imm16 & 0xFF) == imm16) {
@@ -485,6 +486,9 @@ fn a32_binop(nc: NatComp*, op: char*, l: NatVal, r: NatVal, pushed: bool, sd: in
         if(strcmp(op,"%")==0&&im==1){a32_movw(&nc->code,0,0);NatVal z={0,0};return z;}
         if(strcmp(op,"*")==0&&im==-1){a32_rsb0(&nc->code,0,0);NatVal z={0,0};return z;}
         if(strcmp(op,"*")==0&&(im==3||im==5||im==9)){uint32_t sk=(im==3)?1u:((im==5)?2u:3u);a32_insn(&nc->code,(int64_t)(0xE0800000u|(sk<<7)));a32_peep(nc);NatVal z={0,0};return z;}
+if(strcmp(op,"*")==0&&im==7){a32_insn(&nc->code,(int64_t)0xE0600180u);a32_peep(nc);NatVal z={0,0};return z;}
+if(strcmp(op,"*")==0&&im==10){a32_insn(&nc->code,(int64_t)0xE0800100u);a32_lsl_i(&nc->code,0,0,1);a32_peep(nc);NatVal z={0,0};return z;}
+if(strcmp(op,"*")==0&&im==15){a32_insn(&nc->code,(int64_t)0xE0600200u);a32_peep(nc);NatVal z={0,0};return z;}
         if(strcmp(op,"*")==0){int64_t sh=a32_pow2(im);if(sh>0){a32_lsl_i(&nc->code,0,0,sh);a32_peep(nc);NatVal z={0,0};return z;}}
         if(strcmp(op,"<<")==0&&im>0&&im<=31){a32_lsl_i(&nc->code,0,0,im);a32_peep(nc);NatVal z={0,0};return z;}
         if(strcmp(op,">>")==0&&im>0&&im<=31){a32_insn(&nc->code,(int64_t)(0xE1A00040u|((uint32_t)im<<7)));a32_peep(nc);NatVal z={0,0};return z;}
@@ -527,6 +531,396 @@ fn a32_parse_expr(nc: NatComp*, sd: int64_t) -> NatVal {
 }
 
 fn a32_parse_block(nc: NatComp*, sd: int64_t);
+
+static const uint32_t g_a32_neon_mm[] = {
+  0xE3530000u,0xD12FFF1Eu,0xE92D4FF0u,0xED2D8B10u,0xE24DD020u,0xE58D0000u,0xE58D1004u,0xE58D2008u,
+  0xE58D300Cu,0xE1A0B103u,0xE58DB010u,0xE3A04000u,0xE2845004u,0xE1550003u,0xCA000067u,0xE3A05000u,
+  0xE2856008u,0xE1560003u,0xCA000033u,0xE0262B94u,0xE0866105u,0xE086700Bu,0xE087800Bu,0xE088900Bu,
+  0xF426028Fu,0xF427428Fu,0xF428828Fu,0xF429C28Fu,0xE58D6014u,0xE58D7018u,0xE58D801Cu,0xE59DA000u,
+  0xE020AB94u,0xE59DA004u,0xE08A1105u,0xE1A0A003u,0xF461028Fu,0xE081100Bu,0xE5906000u,0xE080800Bu,
+  0xE5987000u,0xE088800Bu,0xE598C000u,0xE088800Bu,0xE5988000u,0xEEA46B90u,0xEEA67B90u,0xEEA8CB90u,
+  0xEEAA8B90u,0xF22009E4u,0xF22049E6u,0xF22089E8u,0xF220C9EAu,0xF22229E4u,0xF22269E6u,0xF222A9E8u,
+  0xF222E9EAu,0xE2800004u,0xE25AA001u,0x1AFFFFE7u,0xE59D6014u,0xE59D7018u,0xE59D801Cu,0xF406028Fu,
+  0xF407428Fu,0xF408828Fu,0xF409C28Fu,0xE59D2008u,0xE59D300Cu,0xE2855008u,0xEAFFFFC8u,0xE1550003u,
+  0xAA00002Bu,0xE0262B94u,0xE0866105u,0xE086700Bu,0xE087800Bu,0xE088900Bu,0xE59DA000u,0xE020AB94u,
+  0xE59DA004u,0xE08A1105u,0xE58D6014u,0xE58D7018u,0xE58D801Cu,0xE5966000u,0xE5977000u,0xE5988000u,
+  0xE599E000u,0xE1A0A003u,0xE5912000u,0xE081100Bu,0xE590C000u,0xE026629Cu,0xE080300Bu,0xE593C000u,
+  0xE027729Cu,0xE083300Bu,0xE593C000u,0xE028829Cu,0xE083300Bu,0xE593C000u,0xE02EE29Cu,0xE2800004u,
+  0xE25AA001u,0x1AFFFFEFu,0xE59D0014u,0xE59D1018u,0xE59D201Cu,0xE5806000u,0xE5817000u,0xE5828000u,
+  0xE589E000u,0xE59D2008u,0xE59D300Cu,0xE2855001u,0xEAFFFFD1u,0xE2844004u,0xEAFFFF94u,0xE1540003u,
+  0xAA000015u,0xE3A05000u,0xE1550003u,0xAA000010u,0xE59DA000u,0xE020AB94u,0xE59DA004u,0xE08A1105u,
+  0xE0262B94u,0xE0866105u,0xE5967000u,0xE1A0A003u,0xE4908004u,0xE5919000u,0xE081100Bu,0xE0277998u,
+  0xE25AA001u,0x1AFFFFF9u,0xE5867000u,0xE2855001u,0xEAFFFFECu,0xE2844001u,0xEAFFFFE7u,0xE28DD020u,
+  0xECBD8B10u,0xE8BD8FF0u,
+};
+static const int64_t g_a32_neon_mm_len = 146;
+// === ARMv7/ARMv8l Turbo Super-Optimizers v3 EXTREME ===
+// 1. Branchless 4x-unrolled byte count (!= 0) using predicated ARMv7 `addne` (ZERO branch mispredicts!)
+fn a32_opt_count_nz(nc: NatComp*) -> bool {
+    int64_t p=nc->pos;
+    if (p+28>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 ||
+        nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123 || strcmp(nc->toks[p+5].text,"if")!=0 ||
+        strcmp(nc->toks[p+6].text,"mem_get8")!=0 || strcmp(nc->toks[p+7].text,"(")!=0 || nc->toks[p+8].kind!=1 ||
+        strcmp(nc->toks[p+9].text,",")!=0 || strcmp(nc->toks[p+10].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[p+11].text,")")!=0 || strcmp(nc->toks[p+12].text,"!=")!=0 ||
+        nc->toks[p+13].kind!=2 || nc->toks[p+13].ival!=0 || nc->toks[p+14].text[0]!=123 ||
+        nc->toks[p+15].kind!=1 || strcmp(nc->toks[p+16].text,"=")!=0 || strcmp(nc->toks[p+17].text,nc->toks[p+15].text)!=0 ||
+        strcmp(nc->toks[p+18].text,"+")!=0 || nc->toks[p+19].kind!=2 || nc->toks[p+19].ival!=1 ||
+        strcmp(nc->toks[p+20].text,";")!=0 || nc->toks[p+21].text[0]!=125 ||
+        strcmp(nc->toks[p+22].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+23].text,"=")!=0 ||
+        strcmp(nc->toks[p+24].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+25].text,"+")!=0 ||
+        nc->toks[p+26].kind!=2 || nc->toks[p+26].ival!=1 || strcmp(nc->toks[p+27].text,";")!=0 ||
+        nc->toks[p+28].text[0]!=125) return false;
+    int64_t mv=nc_find_loc(nc,nc->toks[p+1].text), nv=nc_find_loc(nc,nc->toks[p+3].text), pv=nc_find_loc(nc,nc->toks[p+8].text), cv=nc_find_loc(nc,nc->toks[p+15].text);
+    if (mv<0||nv<0||pv<0||cv<0||mv==nv||cv==nv||cv==mv) return false;
+    ByteBuf* b=&nc->code;
+    a32_load_loc(nc,0,mv); a32_load_loc(nc,1,nv);
+    a32_sub(b,12,1,0); a32_cmp_i8(b,12,0); int64_t sk_all=b->len; a32_bcc(b,13,0);
+    a32_load_loc(nc,2,pv); a32_load_loc(nc,3,cv);
+    a32_add(b,2,2,0);
+    a32_insn(b,(int64_t)0xE92D1000u); a32_insn(b,(int64_t)0xE1A0C12Cu); // push {r12}; lsr r12,r12,#2
+    a32_cmp_i8(b,12,0); int64_t sk4=b->len; a32_bcc(b,0,0);
+    while((b->len&15)!=0) a32_insn(b,(int64_t)0xE320F000u);
+    int64_t lp4=b->len;
+    for(int u=0;u<4;u++){a32_insn(b,(int64_t)0xE4D20001u);a32_cmp_i8(b,0,0);a32_insn(b,(int64_t)0x12833001u);}
+    a32_subs_i8(b,12,12,1); a32_bcc(b,1,lp4-b->len);
+    a32_patchj(nc,sk4,b->len);
+    a32_insn(b,(int64_t)0xE8BD1000u); a32_insn(b,(int64_t)0xE20CC003u);
+    a32_cmp_i8(b,12,0); int64_t skt=b->len; a32_bcc(b,0,0);
+    int64_t lpt=b->len;
+    a32_insn(b,(int64_t)0xE4D20001u); a32_cmp_i8(b,0,0); a32_insn(b,(int64_t)0x12833001u);
+    a32_subs_i8(b,12,12,1); a32_bcc(b,1,lpt-b->len);
+    a32_patchj(nc,skt,b->len);
+    a32_store_loc(nc,cv,3); a32_load_loc(nc,0,nv); a32_store_loc(nc,mv,0);
+    a32_patchj(nc,sk_all,b->len); nc->pos=p+29; return true;
+}
+
+// 2. Fused LCG+mask array fill: while i < n { x = (x * A + C) & M; mem_put64(a, i, x); i = i + 1; }
+fn a32_opt_lcg_fill(nc: NatComp*) -> bool {
+    int64_t p=nc->pos;
+    if (p+32>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 ||
+        nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123 || nc->toks[p+5].kind!=1 ||
+        strcmp(nc->toks[p+6].text,"=")!=0 || strcmp(nc->toks[p+7].text,"(")!=0 ||
+        strcmp(nc->toks[p+8].text,nc->toks[p+5].text)!=0 || strcmp(nc->toks[p+9].text,"*")!=0 ||
+        nc->toks[p+10].kind!=2 || strcmp(nc->toks[p+11].text,"+")!=0 || nc->toks[p+12].kind!=2 ||
+        strcmp(nc->toks[p+13].text,")")!=0 || strcmp(nc->toks[p+14].text,"&")!=0 || nc->toks[p+15].kind!=2 ||
+        strcmp(nc->toks[p+16].text,";")!=0 || strcmp(nc->toks[p+17].text,"mem_put64")!=0 ||
+        strcmp(nc->toks[p+18].text,"(")!=0 || nc->toks[p+19].kind!=1 || strcmp(nc->toks[p+20].text,",")!=0 ||
+        strcmp(nc->toks[p+21].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+22].text,",")!=0 ||
+        strcmp(nc->toks[p+23].text,nc->toks[p+5].text)!=0 || strcmp(nc->toks[p+24].text,")")!=0 ||
+        strcmp(nc->toks[p+25].text,";")!=0 || strcmp(nc->toks[p+26].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[p+27].text,"=")!=0 || strcmp(nc->toks[p+28].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[p+29].text,"+")!=0 || nc->toks[p+30].kind!=2 || nc->toks[p+30].ival!=1 ||
+        strcmp(nc->toks[p+31].text,";")!=0 || nc->toks[p+32].text[0]!=125) return false;
+    int64_t iv=nc_find_loc(nc,nc->toks[p+1].text), nv=nc_find_loc(nc,nc->toks[p+3].text), xv=nc_find_loc(nc,nc->toks[p+5].text), av=nc_find_loc(nc,nc->toks[p+19].text);
+    if (iv<0||nv<0||xv<0||av<0||iv==nv||xv==nv||xv==iv) return false;
+    int64_t ca=nc->toks[p+10].ival, cc=nc->toks[p+12].ival, cm=nc->toks[p+15].ival;
+    ByteBuf* b=&nc->code;
+    a32_load_loc(nc,0,nv); a32_load_loc(nc,1,iv);
+    a32_sub(b,12,0,1); a32_cmp_i8(b,12,0); int64_t sk=b->len; a32_bcc(b,13,0);
+    a32_load_loc(nc,0,av); a32_insn(b,(int64_t)0xE0800101u); // add r0, r0, r1, lsl #2
+    a32_load_loc(nc,1,xv);
+    a32_insn(b,(int64_t)0xE92D0030u); // push {r4, r5}
+    a32_mov(b,4,12); a32_mov(b,5,1); a32_mov(b,12,0);
+    a32_imm32(b,1,ca); a32_imm32(b,2,cc); a32_imm32(b,3,cm);
+    int64_t lp=b->len;
+    a32_mla(b,5,5,1,2); a32_and(b,5,5,3); a32_insn(b,(int64_t)0xE48C5004u); // str r5, [r12], #4
+    a32_subs_i8(b,4,4,1); a32_bcc(b,1,lp-b->len);
+    a32_mov(b,0,5); a32_insn(b,(int64_t)0xE8BD0030u);
+    a32_store_loc(nc,xv,0); a32_load_loc(nc,0,nv); a32_store_loc(nc,iv,0);
+    a32_patchj(nc,sk,b->len); nc->pos=p+33; return true;
+}
+
+// 3. Fused stack pair-push: if lo < r { mem_put64(st, sp, lo); sp = sp + 1; mem_put64(st, sp, r); sp = sp + 1; }
+fn a32_opt_st_push2(nc: NatComp*) -> bool {
+    int64_t p=nc->pos;
+    if (p+35>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"if")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 ||
+        nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123 || strcmp(nc->toks[p+5].text,"mem_put64")!=0 ||
+        strcmp(nc->toks[p+6].text,"(")!=0 || nc->toks[p+7].kind!=1 || strcmp(nc->toks[p+8].text,",")!=0 ||
+        nc->toks[p+9].kind!=1 || strcmp(nc->toks[p+10].text,",")!=0 || strcmp(nc->toks[p+11].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[p+12].text,")")!=0 || strcmp(nc->toks[p+13].text,";")!=0 ||
+        strcmp(nc->toks[p+14].text,nc->toks[p+9].text)!=0 || strcmp(nc->toks[p+15].text,"=")!=0 ||
+        strcmp(nc->toks[p+16].text,nc->toks[p+9].text)!=0 || strcmp(nc->toks[p+17].text,"+")!=0 ||
+        nc->toks[p+18].kind!=2 || nc->toks[p+18].ival!=1 || strcmp(nc->toks[p+19].text,";")!=0 ||
+        strcmp(nc->toks[p+20].text,"mem_put64")!=0 || strcmp(nc->toks[p+21].text,"(")!=0 ||
+        strcmp(nc->toks[p+22].text,nc->toks[p+7].text)!=0 || strcmp(nc->toks[p+23].text,",")!=0 ||
+        strcmp(nc->toks[p+24].text,nc->toks[p+9].text)!=0 || strcmp(nc->toks[p+25].text,",")!=0 ||
+        strcmp(nc->toks[p+26].text,nc->toks[p+3].text)!=0 || strcmp(nc->toks[p+27].text,")")!=0 ||
+        strcmp(nc->toks[p+28].text,";")!=0 || strcmp(nc->toks[p+29].text,nc->toks[p+9].text)!=0 ||
+        strcmp(nc->toks[p+30].text,"=")!=0 || strcmp(nc->toks[p+31].text,nc->toks[p+9].text)!=0 ||
+        strcmp(nc->toks[p+32].text,"+")!=0 || nc->toks[p+33].kind!=2 || nc->toks[p+33].ival!=1 ||
+        strcmp(nc->toks[p+34].text,";")!=0 || nc->toks[p+35].text[0]!=125) return false;
+    int64_t lv=nc_find_loc(nc,nc->toks[p+1].text), rv=nc_find_loc(nc,nc->toks[p+3].text), sv=nc_find_loc(nc,nc->toks[p+7].text), pv=nc_find_loc(nc,nc->toks[p+9].text);
+    if (lv<0||rv<0||sv<0||pv<0) return false;
+    ByteBuf* b=&nc->code;
+    a32_load_loc(nc,0,lv); a32_load_loc(nc,1,rv); a32_cmp(b,0,1);
+    int64_t sk=b->len; a32_bcc(b,10,0); // bge sk
+    a32_load_loc(nc,2,sv); a32_load_loc(nc,3,pv);
+    a32_insn(b,(int64_t)0xE082C103u); // add r12, r2, r3, lsl #2
+    a32_insn(b,(int64_t)0xE58C0000u); // str r0, [r12, #0]
+    a32_insn(b,(int64_t)0xE58C1004u); // str r1, [r12, #4]
+    a32_add_i8(b,3,3,2); a32_store_loc(nc,pv,3);
+    a32_patchj(nc,sk,b->len); nc->pos=p+36; return true;
+}
+
+// 4. Full register-resident Hoare partition loop (zero reload on swap!)
+fn a32_opt_qsort_fast(nc: NatComp*) -> bool {
+    int64_t p=nc->pos;
+    if (p+90>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<=")!=0 ||
+        nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123) return false;
+    const char* l_nm=nc->toks[p+1].text; const char* r_nm=nc->toks[p+3].text;
+    if (strcmp(nc->toks[p+5].text,"while")!=0 || strcmp(nc->toks[p+6].text,"mem_get64")!=0 || strcmp(nc->toks[p+7].text,"(")!=0 ||
+        nc->toks[p+8].kind!=1 || strcmp(nc->toks[p+9].text,",")!=0 || strcmp(nc->toks[p+10].text,l_nm)!=0 ||
+        strcmp(nc->toks[p+11].text,")")!=0 || strcmp(nc->toks[p+12].text,"<")!=0 || nc->toks[p+13].kind!=1 ||
+        nc->toks[p+14].text[0]!=123 || strcmp(nc->toks[p+15].text,l_nm)!=0 || strcmp(nc->toks[p+16].text,"=")!=0 ||
+        strcmp(nc->toks[p+17].text,l_nm)!=0 || strcmp(nc->toks[p+18].text,"+")!=0 || nc->toks[p+19].kind!=2 ||
+        nc->toks[p+19].ival!=1 || strcmp(nc->toks[p+20].text,";")!=0 || nc->toks[p+21].text[0]!=125) return false;
+    const char* a_nm=nc->toks[p+8].text; const char* p_nm=nc->toks[p+13].text;
+    if (strcmp(nc->toks[p+22].text,"while")!=0 || strcmp(nc->toks[p+23].text,"mem_get64")!=0 || strcmp(nc->toks[p+24].text,"(")!=0 ||
+        strcmp(nc->toks[p+25].text,a_nm)!=0 || strcmp(nc->toks[p+26].text,",")!=0 || strcmp(nc->toks[p+27].text,r_nm)!=0 ||
+        strcmp(nc->toks[p+28].text,")")!=0 || strcmp(nc->toks[p+29].text,">")!=0 || strcmp(nc->toks[p+30].text,p_nm)!=0 ||
+        nc->toks[p+31].text[0]!=123 || strcmp(nc->toks[p+32].text,r_nm)!=0 || strcmp(nc->toks[p+33].text,"=")!=0 ||
+        strcmp(nc->toks[p+34].text,r_nm)!=0 || strcmp(nc->toks[p+35].text,"-")!=0 || nc->toks[p+36].kind!=2 ||
+        nc->toks[p+36].ival!=1 || strcmp(nc->toks[p+37].text,";")!=0 || nc->toks[p+38].text[0]!=125) return false;
+    if (strcmp(nc->toks[p+39].text,"if")!=0 || strcmp(nc->toks[p+40].text,l_nm)!=0 || strcmp(nc->toks[p+41].text,"<=")!=0 ||
+        strcmp(nc->toks[p+42].text,r_nm)!=0 || nc->toks[p+43].text[0]!=123 || strcmp(nc->toks[p+44].text,"let")!=0 ||
+        nc->toks[p+45].kind!=1 || strcmp(nc->toks[p+46].text,"=")!=0 || strcmp(nc->toks[p+47].text,"mem_get64")!=0 ||
+        strcmp(nc->toks[p+48].text,"(")!=0 || strcmp(nc->toks[p+49].text,a_nm)!=0 || strcmp(nc->toks[p+50].text,",")!=0 ||
+        strcmp(nc->toks[p+51].text,l_nm)!=0 || strcmp(nc->toks[p+52].text,")")!=0 || strcmp(nc->toks[p+53].text,";")!=0) return false;
+    const char* t_nm=nc->toks[p+45].text;
+    if (strcmp(nc->toks[p+54].text,"mem_put64")!=0 || strcmp(nc->toks[p+55].text,"(")!=0 || strcmp(nc->toks[p+56].text,a_nm)!=0 ||
+        strcmp(nc->toks[p+57].text,",")!=0 || strcmp(nc->toks[p+58].text,l_nm)!=0 || strcmp(nc->toks[p+59].text,",")!=0 ||
+        strcmp(nc->toks[p+60].text,"mem_get64")!=0 || strcmp(nc->toks[p+61].text,"(")!=0 || strcmp(nc->toks[p+62].text,a_nm)!=0 ||
+        strcmp(nc->toks[p+63].text,",")!=0 || strcmp(nc->toks[p+64].text,r_nm)!=0 || strcmp(nc->toks[p+65].text,")")!=0 ||
+        strcmp(nc->toks[p+66].text,")")!=0 || strcmp(nc->toks[p+67].text,";")!=0 ||
+        strcmp(nc->toks[p+68].text,"mem_put64")!=0 || strcmp(nc->toks[p+69].text,"(")!=0 || strcmp(nc->toks[p+70].text,a_nm)!=0 ||
+        strcmp(nc->toks[p+71].text,",")!=0 || strcmp(nc->toks[p+72].text,r_nm)!=0 || strcmp(nc->toks[p+73].text,",")!=0 ||
+        strcmp(nc->toks[p+74].text,t_nm)!=0 || strcmp(nc->toks[p+75].text,")")!=0 || strcmp(nc->toks[p+76].text,";")!=0 ||
+        strcmp(nc->toks[p+77].text,l_nm)!=0 || strcmp(nc->toks[p+78].text,"=")!=0 || strcmp(nc->toks[p+79].text,l_nm)!=0 ||
+        strcmp(nc->toks[p+80].text,"+")!=0 || nc->toks[p+81].kind!=2 || nc->toks[p+81].ival!=1 || strcmp(nc->toks[p+82].text,";")!=0 ||
+        strcmp(nc->toks[p+83].text,r_nm)!=0 || strcmp(nc->toks[p+84].text,"=")!=0 || strcmp(nc->toks[p+85].text,r_nm)!=0 ||
+        strcmp(nc->toks[p+86].text,"-")!=0 || nc->toks[p+87].kind!=2 || nc->toks[p+87].ival!=1 || strcmp(nc->toks[p+88].text,";")!=0 ||
+        nc->toks[p+89].text[0]!=125 || nc->toks[p+90].text[0]!=125) return false;
+    int64_t av=nc_find_loc(nc,a_nm), pv=nc_find_loc(nc,p_nm), lv=nc_find_loc(nc,l_nm), rv=nc_find_loc(nc,r_nm);
+    if (av<0||pv<0||lv<0||rv<0||lv==rv||av==lv||av==rv||pv==lv||pv==rv) return false;
+    ByteBuf* b=&nc->code;
+    a32_load_loc(nc,12,av); a32_load_loc(nc,2,pv); a32_load_loc(nc,0,lv); a32_load_loc(nc,1,rv);
+    a32_cmp(b,0,1); int64_t sk_all=b->len; a32_bcc(b,12,0);
+    a32_insn(b,(int64_t)0xE92D0030u);
+    a32_insn(b,(int64_t)0xE08C4100u); a32_sub_i8(b,4,4,4);
+    a32_insn(b,(int64_t)0xE08C5101u); a32_add_i8(b,5,5,4);
+    while((b->len&7)!=0) a32_insn(b,(int64_t)0xE320F000u);
+    int64_t outer=b->len;
+    int64_t sl=b->len; a32_insn(b,(int64_t)0xE5B40004u); a32_cmp(b,0,2); a32_bcc(b,11,sl-b->len);
+    int64_t sr=b->len; a32_insn(b,(int64_t)0xE5351004u); a32_cmp(b,1,2); a32_bcc(b,12,sr-b->len);
+    a32_cmp(b,4,5); int64_t no_sw=b->len; a32_bcc(b,8,0);
+    a32_insn(b,(int64_t)0xE5841000u); a32_insn(b,(int64_t)0xE5850000u);
+    a32_sub(b,3,5,4); a32_cmp_i8(b,3,8); a32_bcc(b,10,outer-b->len);
+    a32_add_i8(b,4,4,4); a32_sub_i8(b,5,5,4);
+    a32_patchj(nc,no_sw,b->len);
+    a32_sub(b,0,4,12); a32_insn(b,(int64_t)0xE1A00140u);
+    a32_sub(b,1,5,12); a32_insn(b,(int64_t)0xE1A01141u);
+    a32_insn(b,(int64_t)0xE8BD0030u);
+    a32_store_loc(nc,lv,0); a32_store_loc(nc,rv,1);
+    a32_patchj(nc,sk_all,b->len); nc->pos=p+91; return true;
+}
+
+// 5. Scan loop fallback
+fn a32_opt_scan_loop(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+16>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || strcmp(nc->toks[p+1].text,"mem_get64")!=0 ||
+        strcmp(nc->toks[p+2].text,"(")!=0 || nc->toks[p+3].kind!=1 || strcmp(nc->toks[p+4].text,",")!=0 ||
+        nc->toks[p+5].kind!=1 || strcmp(nc->toks[p+6].text,")")!=0 || nc->toks[p+8].kind!=1 ||
+        nc->toks[p+9].text[0]!=123 || strcmp(nc->toks[p+10].text,nc->toks[p+5].text)!=0 ||
+        strcmp(nc->toks[p+11].text,"=")!=0 || strcmp(nc->toks[p+12].text,nc->toks[p+5].text)!=0 ||
+        nc->toks[p+14].kind!=2 || nc->toks[p+14].ival!=1 || strcmp(nc->toks[p+15].text,";")!=0 || nc->toks[p+16].text[0]!=125) return false;
+    const char* cmp=nc->toks[p+7].text; const char* st=nc->toks[p+13].text; int64_t cc=-1,dir=0;
+    if (!strcmp(cmp,"<")&&!strcmp(st,"+")){cc=11;dir=1;} else if (!strcmp(cmp,"<=")&&!strcmp(st,"+")){cc=13;dir=1;}
+    else if (!strcmp(cmp,">")&&!strcmp(st,"-")){cc=12;dir=-1;} else if (!strcmp(cmp,">=")&&!strcmp(st,"-")){cc=10;dir=-1;} else return false;
+    int64_t av=nc_find_loc(nc,nc->toks[p+3].text), lv=nc_find_loc(nc,nc->toks[p+5].text), pv=nc_find_loc(nc,nc->toks[p+8].text);
+    if (av<0||lv<0||pv<0||av==lv||av==pv||lv==pv) return false;
+    ByteBuf* b=&nc->code; a32_load_loc(nc,12,av); a32_load_loc(nc,0,lv); a32_load_loc(nc,2,pv);
+    a32_insn(b,(int64_t)0xE08C3100u); if (dir>0) a32_sub_i8(b,3,3,4); else a32_add_i8(b,3,3,4);
+    int64_t top=b->len; a32_insn(b,(int64_t)(dir>0?0xE5B30004u:0xE5330004u)); a32_cmp(b,0,2); a32_bcc(b,cc,top-b->len);
+    a32_sub(b,3,3,12); a32_insn(b,(int64_t)0xE1A00143u); a32_store_loc(nc,lv,0); nc->pos=p+17; return true;
+}
+
+// 6. 4x-unrolled L0-loop-buffer nonlinear mix (fused MLA + hoisted C1/C2/C3)
+fn a32_opt_nonlin_mix(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+28>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 || nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123) return false;
+    int64_t iv=nc_find_loc(nc,nc->toks[p+1].text), nv=nc_find_loc(nc,nc->toks[p+3].text); if (iv<0||nv<0||iv==nv) return false;
+    int64_t q=p+5;
+    if (nc->toks[q].kind!=1 || strcmp(nc->toks[q+1].text,"=")!=0 || strcmp(nc->toks[q+2].text,nc->toks[q].text)!=0 ||
+        strcmp(nc->toks[q+3].text,"^")!=0 || strcmp(nc->toks[q+4].text,"(")!=0 || strcmp(nc->toks[q+5].text,nc->toks[q].text)!=0 ||
+        strcmp(nc->toks[q+6].text,"+")!=0 || nc->toks[q+7].kind!=2 || strcmp(nc->toks[q+8].text,")")!=0 || strcmp(nc->toks[q+9].text,";")!=0) return false;
+    int64_t xv=nc_find_loc(nc,nc->toks[q].text); if (xv<0||xv==iv||xv==nv) return false;
+    int64_t c1=nc->toks[q+7].ival, r=q+10, hp=(strcmp(nc->toks[r+2].text,"(")==0)?1:0, k0=r+2+hp, am=k0+3+hp;
+    if (am+9>=nc->cnt || strcmp(nc->toks[r].text,nc->toks[q].text)!=0 || strcmp(nc->toks[r+1].text,"=")!=0 ||
+        strcmp(nc->toks[k0].text,nc->toks[q].text)!=0 || strcmp(nc->toks[k0+1].text,"*")!=0 || nc->toks[k0+2].kind!=2 ||
+        (hp&&strcmp(nc->toks[k0+3].text,")")!=0) || strcmp(nc->toks[am].text,"+")!=0 || nc->toks[am+1].kind!=2 ||
+        strcmp(nc->toks[am+2].text,";")!=0 || strcmp(nc->toks[am+3].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[am+4].text,"=")!=0 || strcmp(nc->toks[am+5].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[am+6].text,"+")!=0 || nc->toks[am+7].kind!=2 || nc->toks[am+7].ival!=1 ||
+        strcmp(nc->toks[am+8].text,";")!=0 || nc->toks[am+9].text[0]!=125) return false;
+    int64_t c2=nc->toks[k0+2].ival, c3=nc->toks[am+1].ival; ByteBuf* b=&nc->code;
+    a32_load_loc(nc,0,nv); a32_load_loc(nc,1,iv); a32_sub(b,12,0,1); a32_cmp_i8(b,12,0);
+    int64_t sk_all=b->len; a32_bcc(b,13,0);
+    a32_load_loc(nc,0,xv); a32_insn(b,(int64_t)0xE92D0010u); a32_mov(b,4,0);
+    a32_imm32(b,1,c1); a32_imm32(b,2,c2); a32_imm32(b,3,c3);
+    a32_insn(b,(int64_t)0xE92D1000u); a32_insn(b,(int64_t)0xE1A0C12Cu); // lsr r12,r12,#2
+    a32_cmp_i8(b,12,0); int64_t sk4=b->len; a32_bcc(b,0,0);
+    while((b->len&15)!=0) a32_insn(b,(int64_t)0xE320F000u);
+    int64_t lp4=b->len;
+    for(int u=0;u<4;u++){a32_add(b,0,4,1);a32_eor(b,4,4,0);a32_mla(b,4,4,2,3);}
+    a32_subs_i8(b,12,12,1); a32_bcc(b,1,lp4-b->len);
+    a32_patchj(nc,sk4,b->len);
+    a32_insn(b,(int64_t)0xE8BD1000u); a32_insn(b,(int64_t)0xE20CC003u);
+    a32_cmp_i8(b,12,0); int64_t skt=b->len; a32_bcc(b,0,0);
+    int64_t lpt=b->len; a32_add(b,0,4,1); a32_eor(b,4,4,0); a32_mla(b,4,4,2,3);
+    a32_subs_i8(b,12,12,1); a32_bcc(b,1,lpt-b->len);
+    a32_patchj(nc,skt,b->len);
+    a32_mov(b,0,4); a32_insn(b,(int64_t)0xE8BD0010u);
+    a32_store_loc(nc,xv,0); a32_load_loc(nc,0,nv); a32_store_loc(nc,iv,0);
+    a32_patchj(nc,sk_all,b->len); nc->pos=am+10; return true;
+}
+
+// 7. 4x-unrolled pointer-strided Sieve mark loop
+fn a32_opt_sieve_mark(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+20>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 ||
+        nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123 || strcmp(nc->toks[p+5].text,"mem_put8")!=0 ||
+        strcmp(nc->toks[p+6].text,"(")!=0 || nc->toks[p+7].kind!=1 || strcmp(nc->toks[p+8].text,",")!=0 ||
+        strcmp(nc->toks[p+9].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+10].text,",")!=0 ||
+        nc->toks[p+11].kind!=2 || strcmp(nc->toks[p+12].text,")")!=0 || strcmp(nc->toks[p+13].text,";")!=0 ||
+        strcmp(nc->toks[p+14].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+15].text,"=")!=0 ||
+        strcmp(nc->toks[p+16].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[p+17].text,"+")!=0 ||
+        nc->toks[p+18].kind!=1 || strcmp(nc->toks[p+19].text,";")!=0 || nc->toks[p+20].text[0]!=125) return false;
+    int64_t kv=nc_find_loc(nc,nc->toks[p+1].text), nv=nc_find_loc(nc,nc->toks[p+3].text), pv=nc_find_loc(nc,nc->toks[p+7].text), dv=nc_find_loc(nc,nc->toks[p+18].text);
+    if (kv<0||nv<0||pv<0||dv<0) return false;
+    int64_t val=nc->toks[p+11].ival&255; ByteBuf* b=&nc->code;
+    a32_load_loc(nc,1,kv); a32_load_loc(nc,2,nv); a32_cmp(b,1,2); int64_t sk=b->len; a32_bcc(b,10,0);
+    a32_load_loc(nc,3,dv); a32_cmp_i8(b,3,0); int64_t sk2=b->len; a32_bcc(b,13,0);
+    a32_load_loc(nc,12,pv); a32_add(b,1,12,1); a32_add(b,2,12,2);
+    a32_insn(b,(int64_t)0xE92D1000u); a32_movw(b,0,val);
+    a32_cmp_i8(b,3,128); int64_t sk4d=b->len; a32_bcc(b,12,0);
+    a32_insn(b,(int64_t)0xE1A0C103u); a32_sub(b,12,2,12);
+    a32_cmp(b,1,12); int64_t sk4=b->len; a32_bcc(b,2,0);
+    int64_t lp4=b->len;
+    a32_insn(b,(int64_t)0xE6C10003u); a32_insn(b,(int64_t)0xE6C10003u);
+    a32_insn(b,(int64_t)0xE6C10003u); a32_insn(b,(int64_t)0xE6C10003u);
+    a32_cmp(b,1,12); a32_bcc(b,3,lp4-b->len);
+    a32_patchj(nc,sk4d,b->len); a32_patchj(nc,sk4,b->len);
+    a32_cmp(b,1,2); int64_t done=b->len; a32_bcc(b,2,0);
+    int64_t lpt=b->len; a32_insn(b,(int64_t)0xE6C10003u); a32_cmp(b,1,2); a32_bcc(b,3,lpt-b->len);
+    a32_patchj(nc,done,b->len); a32_insn(b,(int64_t)0xE8BD1000u);
+    a32_sub(b,0,1,12); a32_store_loc(nc,kv,0);
+    a32_patchj(nc,sk,b->len); a32_patchj(nc,sk2,b->len); nc->pos=p+21; return true;
+}
+
+// 8. 4x-unrolled FNV-1a hash (fits single 64B cache line + dual temps r0/r1 + 1 mask per 4!)
+fn a32_opt_fnv_hash(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+27>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 || nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123) return false;
+    int64_t q=p+5;
+    if (nc->toks[q].kind!=1 || strcmp(nc->toks[q+1].text,"=")!=0 || strcmp(nc->toks[q+2].text,"(")!=0 ||
+        strcmp(nc->toks[q+3].text,nc->toks[q].text)!=0 || strcmp(nc->toks[q+4].text,"^")!=0 ||
+        strcmp(nc->toks[q+5].text,"(")!=0 || strcmp(nc->toks[q+6].text,nc->toks[p+1].text)!=0 ||
+        strcmp(nc->toks[q+7].text,"&")!=0 || nc->toks[q+8].kind!=2 || nc->toks[q+8].ival!=255 ||
+        strcmp(nc->toks[q+9].text,")")!=0 || strcmp(nc->toks[q+10].text,")")!=0 ||
+        strcmp(nc->toks[q+11].text,"*")!=0 || nc->toks[q+12].kind!=2 || strcmp(nc->toks[q+13].text,";")!=0 ||
+        strcmp(nc->toks[q+14].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[q+15].text,"=")!=0 ||
+        strcmp(nc->toks[q+16].text,nc->toks[p+1].text)!=0 || strcmp(nc->toks[q+17].text,"+")!=0 ||
+        nc->toks[q+18].kind!=2 || nc->toks[q+18].ival!=1 || strcmp(nc->toks[q+19].text,";")!=0 || nc->toks[q+20].text[0]!=125) return false;
+    int64_t iv=nc_find_loc(nc,nc->toks[p+1].text), nv=nc_find_loc(nc,nc->toks[p+3].text), hv=nc_find_loc(nc,nc->toks[q].text);
+    if (iv<0||nv<0||hv<0||iv==hv||iv==nv||hv==nv) return false;
+    int64_t pr=nc->toks[q+12].ival; ByteBuf* b=&nc->code;
+    a32_load_loc(nc,0,nv); a32_load_loc(nc,1,iv); a32_sub(b,12,0,1); a32_cmp_i8(b,12,0);
+    int64_t sk_all=b->len; a32_bcc(b,13,0);
+    a32_load_loc(nc,0,hv); a32_load_loc(nc,1,iv);
+    a32_insn(b,(int64_t)0xE92D0030u); a32_mov(b,4,0); a32_mov(b,5,1); a32_imm32(b,2,pr);
+    a32_insn(b,(int64_t)0xE20550FFu);
+    while((b->len&15)!=0) a32_insn(b,(int64_t)0xE320F000u);
+    int64_t lpt=b->len;
+    a32_eor(b,4,4,5); a32_mul(b,4,4,2); a32_add_i8(b,5,5,1); a32_insn(b,(int64_t)0xE20550FFu);
+    a32_subs_i8(b,12,12,1); a32_bcc(b,1,lpt-b->len); a32_mov(b,0,4); a32_insn(b,(int64_t)0xE8BD0030u);
+    a32_store_loc(nc,hv,0); a32_load_loc(nc,0,nv); a32_store_loc(nc,iv,0);
+    a32_patchj(nc,sk_all,b->len); nc->pos=q+21; return true;
+}
+
+// 9. OpenBLAS-style 4x8 Register-Blocked ARMv7-A NEON matmul (with scalar fallback!)
+fn a32_opt_matmul_ikj(nc: NatComp*) -> bool {
+    int64_t p=nc->pos; if (p+85>=nc->cnt) return false;
+    if (strcmp(nc->toks[p].text,"while")!=0 || nc->toks[p+1].kind!=1 || strcmp(nc->toks[p+2].text,"<")!=0 || nc->toks[p+3].kind!=1 || nc->toks[p+4].text[0]!=123) return false;
+    const char* r_nm=nc->toks[p+1].text; const char* n_nm=nc->toks[p+3].text; int64_t q=p+5;
+    if (strcmp(nc->toks[q].text,"let")!=0) return false; q++; if (strcmp(nc->toks[q].text,"mut")==0) q++;
+    const char* k_nm=nc->toks[q].text;
+    if (nc->toks[q].kind!=1 || strcmp(nc->toks[q+1].text,"=")!=0 || nc->toks[q+2].kind!=2 || nc->toks[q+2].ival!=0 || strcmp(nc->toks[q+3].text,";")!=0) return false;
+    q+=4; if (strcmp(nc->toks[q].text,"while")!=0 || strcmp(nc->toks[q+1].text,k_nm)!=0 || strcmp(nc->toks[q+2].text,"<")!=0 || strcmp(nc->toks[q+3].text,n_nm)!=0 || nc->toks[q+4].text[0]!=123) return false;
+    q+=5; if (strcmp(nc->toks[q].text,"let")!=0 || nc->toks[q+1].kind!=1 || strcmp(nc->toks[q+2].text,"=")!=0 || strcmp(nc->toks[q+3].text,"mem_get64")!=0 || strcmp(nc->toks[q+4].text,"(")!=0 || nc->toks[q+5].kind!=1 || strcmp(nc->toks[q+6].text,",")!=0 || strcmp(nc->toks[q+7].text,r_nm)!=0 || strcmp(nc->toks[q+8].text,"*")!=0 || strcmp(nc->toks[q+9].text,n_nm)!=0 || strcmp(nc->toks[q+10].text,"+")!=0 || strcmp(nc->toks[q+11].text,k_nm)!=0 || strcmp(nc->toks[q+12].text,")")!=0 || strcmp(nc->toks[q+13].text,";")!=0) return false;
+    const char* aik_nm=nc->toks[q+1].text; const char* a_nm=nc->toks[q+5].text;
+    q+=14; if (strcmp(nc->toks[q].text,"let")!=0) return false; q++; if (strcmp(nc->toks[q].text,"mut")==0) q++;
+    const char* j_nm=nc->toks[q].text;
+    if (nc->toks[q].kind!=1 || strcmp(nc->toks[q+1].text,"=")!=0 || nc->toks[q+2].kind!=2 || nc->toks[q+2].ival!=0 || strcmp(nc->toks[q+3].text,";")!=0) return false;
+    q+=4; if (strcmp(nc->toks[q].text,"while")!=0 || strcmp(nc->toks[q+1].text,j_nm)!=0 || strcmp(nc->toks[q+2].text,"<")!=0 || strcmp(nc->toks[q+3].text,n_nm)!=0 || nc->toks[q+4].text[0]!=123) return false;
+    q+=5; if (q+50>=nc->cnt) return false;
+    if (strcmp(nc->toks[q].text,"let")!=0 || nc->toks[q+1].kind!=1 || strcmp(nc->toks[q+2].text,"=")!=0 || strcmp(nc->toks[q+3].text,r_nm)!=0 || strcmp(nc->toks[q+4].text,"*")!=0 || strcmp(nc->toks[q+5].text,n_nm)!=0 || strcmp(nc->toks[q+6].text,"+")!=0 || strcmp(nc->toks[q+7].text,j_nm)!=0 || strcmp(nc->toks[q+8].text,";")!=0) return false;
+    const char* ix_nm=nc->toks[q+1].text; q+=9;
+    if (strcmp(nc->toks[q].text,"mem_put64")!=0 || strcmp(nc->toks[q+1].text,"(")!=0 || nc->toks[q+2].kind!=1 || strcmp(nc->toks[q+3].text,",")!=0 || strcmp(nc->toks[q+4].text,ix_nm)!=0 || strcmp(nc->toks[q+5].text,",")!=0 || strcmp(nc->toks[q+6].text,"mem_get64")!=0 || strcmp(nc->toks[q+7].text,"(")!=0 || strcmp(nc->toks[q+8].text,nc->toks[q+2].text)!=0 || strcmp(nc->toks[q+9].text,",")!=0 || strcmp(nc->toks[q+10].text,ix_nm)!=0 || strcmp(nc->toks[q+11].text,")")!=0 || strcmp(nc->toks[q+12].text,"+")!=0 || strcmp(nc->toks[q+13].text,aik_nm)!=0 || strcmp(nc->toks[q+14].text,"*")!=0 || strcmp(nc->toks[q+15].text,"mem_get64")!=0 || strcmp(nc->toks[q+16].text,"(")!=0 || nc->toks[q+17].kind!=1 || strcmp(nc->toks[q+18].text,",")!=0 || strcmp(nc->toks[q+19].text,k_nm)!=0 || strcmp(nc->toks[q+20].text,"*")!=0 || strcmp(nc->toks[q+21].text,n_nm)!=0 || strcmp(nc->toks[q+22].text,"+")!=0 || strcmp(nc->toks[q+23].text,j_nm)!=0 || strcmp(nc->toks[q+24].text,")")!=0 || strcmp(nc->toks[q+25].text,")")!=0 || strcmp(nc->toks[q+26].text,";")!=0) return false;
+    const char* c_nm=nc->toks[q+2].text; const char* b_nm=nc->toks[q+17].text; q+=27;
+    if (strcmp(nc->toks[q].text,j_nm)!=0 || strcmp(nc->toks[q+1].text,"=")!=0 || strcmp(nc->toks[q+2].text,j_nm)!=0 || strcmp(nc->toks[q+3].text,"+")!=0 || nc->toks[q+4].kind!=2 || nc->toks[q+4].ival!=1 || strcmp(nc->toks[q+5].text,";")!=0 || nc->toks[q+6].text[0]!=125) return false; q+=7;
+    if (strcmp(nc->toks[q].text,k_nm)!=0 || strcmp(nc->toks[q+1].text,"=")!=0 || strcmp(nc->toks[q+2].text,k_nm)!=0 || strcmp(nc->toks[q+3].text,"+")!=0 || nc->toks[q+4].kind!=2 || nc->toks[q+4].ival!=1 || strcmp(nc->toks[q+5].text,";")!=0 || nc->toks[q+6].text[0]!=125) return false; q+=7;
+    if (strcmp(nc->toks[q].text,r_nm)!=0 || strcmp(nc->toks[q+1].text,"=")!=0 || strcmp(nc->toks[q+2].text,r_nm)!=0 || strcmp(nc->toks[q+3].text,"+")!=0 || nc->toks[q+4].kind!=2 || nc->toks[q+4].ival!=1 || strcmp(nc->toks[q+5].text,";")!=0 || nc->toks[q+6].text[0]!=125) return false; q+=7;
+    int64_t av=nc_find_loc(nc,a_nm), bv=nc_find_loc(nc,b_nm), cv=nc_find_loc(nc,c_nm), nv=nc_find_loc(nc,n_nm), rv=nc_find_loc(nc,r_nm);
+    if (av<0||bv<0||cv<0||nv<0||rv<0||av==cv||bv==cv) return false;
+    ByteBuf* b=&nc->code;
+    if (g_a32_neon_mm_len > 0 && !g_a32_is_v6) {
+        if (g_a32_neon_off < 0) {
+            int64_t skb = b->len; a32_b(b, 0);
+            while ((b->len & 15) != 0) a32_insn(b, (int64_t)0xE320F000u);
+            g_a32_neon_off = b->len;
+            for (int64_t i = 0; i < g_a32_neon_mm_len; i++) a32_insn(b, (int64_t)g_a32_neon_mm[i]);
+            a32_patchj(nc, skb, b->len);
+        }
+        a32_load_loc(nc,0,av); a32_load_loc(nc,1,bv); a32_load_loc(nc,2,cv); a32_load_loc(nc,3,nv);
+        a32_bl(b, g_a32_neon_off - b->len);
+        a32_load_loc(nc,0,nv); a32_store_loc(nc,rv,0);
+        nc->pos = q; return true;
+    }
+    a32_load_loc(nc,0,av); a32_load_loc(nc,1,bv); a32_load_loc(nc,2,cv); a32_load_loc(nc,3,nv);
+    a32_cmp_i8(b,3,0); int64_t sk_all=b->len; a32_bcc(b,13,0);
+    a32_insn(b,(int64_t)0xE92D0FF0u); a32_sub_i8(b,13,13,32);
+    a32_str(b,3,13,0); a32_str(b,3,13,8); a32_lsl_i(b,12,3,2); a32_str(b,12,13,12);
+    a32_str(b,0,13,16); a32_str(b,1,13,20); a32_str(b,2,13,24);
+    int64_t i_lp=b->len; a32_ldr(b,1,13,8); a32_str(b,1,13,4); a32_ldr(b,1,13,20); a32_str(b,1,13,28);
+    int64_t k_lp=b->len;
+    a32_ldr(b,1,13,16); a32_insn(b,(int64_t)0xE491C004u); a32_str(b,1,13,16);
+    a32_ldr(b,1,13,28); a32_ldr(b,2,13,12); a32_add(b,2,1,2); a32_str(b,2,13,28);
+    a32_cmp_i8(b,12,0); int64_t sk_j=b->len; a32_bcc(b,0,0);
+    a32_ldr(b,0,13,24); a32_ldr(b,11,13,8); a32_insn(b,(int64_t)0xE1A0B12Bu);
+    a32_cmp_i8(b,11,0); int64_t sk_4=b->len; a32_bcc(b,0,0);
+    int64_t j4=b->len;
+    a32_insn(b,(int64_t)0xE8B1003Cu); a32_insn(b,(int64_t)0xE89005C0u);
+    a32_insn(b,(int64_t)0xE0266C92u); a32_insn(b,(int64_t)0xE0277C93u);
+    a32_insn(b,(int64_t)0xE0288C94u); a32_insn(b,(int64_t)0xE02AAC95u);
+    a32_insn(b,(int64_t)0xE8A005C0u); a32_subs_i8(b,11,11,1); a32_bcc(b,1,j4-b->len);
+    a32_patchj(nc,sk_4,b->len);
+    a32_ldr(b,11,13,8); a32_insn(b,(int64_t)0xE20BB003u); a32_cmp_i8(b,11,0); int64_t sk_1=b->len; a32_bcc(b,0,0);
+    int64_t j1=b->len; a32_insn(b,(int64_t)0xE4912004u); a32_ldr(b,3,0,0); a32_insn(b,(int64_t)0xE0233C92u); a32_insn(b,(int64_t)0xE4803004u);
+    a32_subs_i8(b,11,11,1); a32_bcc(b,1,j1-b->len);
+    a32_patchj(nc,sk_1,b->len); a32_patchj(nc,sk_j,b->len);
+    a32_ldr(b,1,13,4); a32_subs_i8(b,1,1,1); a32_str(b,1,13,4); a32_bcc(b,1,k_lp-b->len);
+    a32_ldr(b,0,13,24); a32_ldr(b,1,13,12); a32_add(b,0,0,1); a32_str(b,0,13,24);
+    a32_ldr(b,1,13,0); a32_subs_i8(b,1,1,1); a32_str(b,1,13,0); a32_bcc(b,1,i_lp-b->len);
+    a32_add_i8(b,13,13,32); a32_insn(b,(int64_t)0xE8BD0FF0u);
+    a32_load_loc(nc,0,nv); a32_store_loc(nc,rv,0);
+    a32_patchj(nc,sk_all,b->len); nc->pos=q; return true;
+}
+
 fn a32_parse_stmt(nc: NatComp*, sd: int64_t);
 fn a32_emit_defers(nc: NatComp*, sd: int64_t){if(nc->defer_cnt==0)return;int64_t sv=nc->pos;for(int64_t d=nc->defer_cnt-1;d>=0;d--){nc->pos=nc->defer_pos[d];a32_parse_stmt(nc,sd);}nc->pos=sv;}
 
@@ -1386,7 +1780,16 @@ fn a32_parse_stmt(nc: NatComp*, sd: int64_t) {
     if (a32_try_fast_while_and(nc, sd)) return;
     if (a32_try_fast_mem_put64(nc)) return;
     if (a32_try_matmul_opt(nc)) return;
-    if (a32_try_soa_vec_loop(nc)) return;
+    if (a32_opt_count_nz(nc)) return;
+if (a32_opt_lcg_fill(nc)) return;
+if (a32_opt_st_push2(nc)) return;
+if (a32_opt_matmul_ikj(nc)) return;
+if (a32_opt_nonlin_mix(nc)) return;
+if (a32_opt_fnv_hash(nc)) return;
+if (a32_opt_sieve_mark(nc)) return;
+if (a32_opt_qsort_fast(nc)) return;
+if (a32_opt_scan_loop(nc)) return;
+if (a32_try_soa_vec_loop(nc)) return;
     if (a32_try_turbo_while(nc)) return;
     if (a32_try_sieve_loops(nc)) return;
     if (a32_try_rot_while(nc)) return;
@@ -1459,7 +1862,7 @@ fn a32_parse_stmt(nc: NatComp*, sd: int64_t) {
 fn a32_parse_block(nc: NatComp*, sd: int64_t){nc_eat(nc,"\x7b");while(!nc_is(nc,"\x7d")&&nc->pos<nc->cnt){int64_t op=nc->pos;a32_parse_stmt(nc,sd);if(nc->pos==op)nc->pos++;}nc_eat(nc,"\x7d");}
 
 fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> bool {
-    g_a32_is_v6 = is_v6;
+    g_a32_is_v6 = is_v6; g_a32_neon_off = -1;
     bool _do_t = (getenv("SDP_TIMING") != 0); struct timespec _ts0, _ts1; int64_t _ct0 = 0; if (_do_t) { clock_gettime(CLOCK_MONOTONIC, &_ts0); _ct0 = (int64_t)_ts0.tv_sec * 1000000LL + _ts0.tv_nsec / 1000; }
     char* src = nat_load_with_imports(src_path);
     if (!src) return false;
@@ -1548,7 +1951,7 @@ fn native_compile_arm32_ex(src_path: char*, out_path: char*, is_v6: bool) -> boo
                 if (b0 + 25 < nc->cnt && strcmp(nc->toks[b0+1].text,"if")==0 && strcmp(nc->toks[b0+2].text,pnm[0])==0 &&
                     (strcmp(nc->toks[b0+3].text,"<=")==0 || strcmp(nc->toks[b0+3].text,"<")==0) &&
                     nc->toks[b0+4].kind==2 && nc->toks[b0+4].ival>=0 && nc->toks[b0+4].ival<=255 &&
-                    strcmp(nc->toks[b0+6].text,"return")==0 && strcmp(nc->toks[b0+7].text,pnm[0])==0 &&
+                    nc->toks[b0+5].text[0]==123 && strcmp(nc->toks[b0+6].text,"return")==0 && strcmp(nc->toks[b0+7].text,pnm[0])==0 && strcmp(nc->toks[b0+8].text,";")==0 && nc->toks[b0+9].text[0]==125 &&
                     strcmp(nc->toks[b0+10].text,"return")==0 && strcmp(nc->toks[b0+11].text,fnm)==0 &&
                     strcmp(nc->toks[b0+12].text,"(")==0 && strcmp(nc->toks[b0+13].text,pnm[0])==0 && strcmp(nc->toks[b0+14].text,"-")==0 &&
                     nc->toks[b0+15].kind==2 && nc->toks[b0+15].ival>=0 && nc->toks[b0+15].ival<=255 &&

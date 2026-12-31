@@ -176,11 +176,11 @@ fn ws_sig_set(g:WsSignals*, id:int32_t, v:int64_t) {
 // Exact 2-pass Flex/Col layout solver (fixes ws_compiler.sdp's rough card height guess)
 typedef struct { int32_t x, y, w, h, pad, gap, is_row, parent, first, next; } WsBox;
 
-static void ws2_measure(WsBox* bs, int id) {
+static void ws2_measure_d(WsBox* bs, int id, int dep) { if (dep > 64 || id < 0) return;
     WsBox* b = &bs[id];
     int c = b->first, n = 0, cw = 0, ch = 0;
     while (c >= 0) {
-        ws2_measure(bs, c);
+        ws2_measure_d(bs, c, dep + 1);
         if (b->is_row) { cw += bs[c].w; if (bs[c].h > ch) ch = bs[c].h; }
         else           { ch += bs[c].h; if (bs[c].w > cw) cw = bs[c].w; }
         n++; c = bs[c].next;
@@ -190,15 +190,17 @@ static void ws2_measure(WsBox* bs, int id) {
     if (ch + b->pad * 2 > b->h) b->h = ch + b->pad * 2;
 }
 
-static void ws2_place(WsBox* bs, int id, int ox, int oy) {
+static void ws2_measure(WsBox* bs, int id) { ws2_measure_d(bs, id, 0); }
+static void ws2_place_d(WsBox* bs, int id, int ox, int oy, int dep) { if (dep > 64 || id < 0) return;
     WsBox* b = &bs[id]; b->x = ox; b->y = oy;
     int cx = ox + b->pad, cy = oy + b->pad, c = b->first;
     while (c >= 0) {
-        ws2_place(bs, c, cx, cy);
+        ws2_place_d(bs, c, cx, cy, dep + 1);
         if (b->is_row) cx += bs[c].w + b->gap; else cy += bs[c].h + b->gap;
         c = bs[c].next;
-    }
-}
+        }
+        }
+        static void ws2_place(WsBox* bs, int id, int ox, int oy) { ws2_place_d(bs, id, ox, oy, 0); }
 
 fn wvm2_selftest(void) -> int {
     Wvm2Ctx ctx; memset(&ctx, 0, sizeof(ctx)); ctx.caps = WSOD_CAP_CANVAS; ctx.gas = 10000;

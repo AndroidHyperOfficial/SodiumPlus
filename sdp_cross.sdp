@@ -142,8 +142,8 @@ fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
 }
 
 fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
-    char _tso[] = "/tmp/.sdp_so_XXXXXX"; int _sf = mkstemp(_tso); if (_sf >= 0) close(_sf); char* tmp_so = _tso; const char* pfx = getenv("PREFIX"); char pbuf[256];
-    if (pfx) { snprintf(pbuf,256,"%s/tmp/.sdp_libmain.so",pfx); tmp_so=pbuf; }
+    char _tso[512]; int _sf = sdp_tmp_mkstemp("sdpso", _tso, sizeof(_tso)); if (_sf >= 0) close(_sf); char* tmp_so = _tso; const char* pfx = getenv("PREFIX"); char pbuf[256]; (void)pfx; (void)pbuf;
+    if (pfx && pfx[0]) { remove(_tso); snprintf(pbuf,256,"%s/tmp/.sdp_so_XXXXXX",pfx); int _pf=mkstemp(pbuf); if(_pf>=0){close(_pf);tmp_so=pbuf;} }
     if (!native_compile_file(src_path, tmp_so, "arm64")) return false;
     FILE* sf = fopen(tmp_so, "rb"); if (!sf) return false;
     fseek(sf,0,SEEK_END); long rsz=ftell(sf); fseek(sf,0,SEEK_SET);

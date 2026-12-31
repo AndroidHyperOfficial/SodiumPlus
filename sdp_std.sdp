@@ -266,7 +266,7 @@ fn time_now_ms() -> int64_t {
 }
 
 fn time_sleep_ms(ms: int64_t) {
-    usleep((useconds_t)(ms * 1000));
+    if (ms <= 0) return; struct timespec _ts; _ts.tv_sec = (time_t)(ms / 1000); _ts.tv_nsec = (long)((ms % 1000) * 1000000L); nanosleep(&_ts, 0);
 }
 
 // ==========================================
@@ -387,7 +387,8 @@ impl Channel {
 // 6. Native Memory, Arena Bump Allocator & ByteBuf
 // ==========================================
 fn os_alloc_rw(size: int64_t) -> int64_t {
-    return (int64_t)(uintptr_t)mmap(0, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* _m = mmap(0, (size_t)(size > 0 ? size : 4096), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+return (_m == MAP_FAILED) ? 0 : (int64_t)(uintptr_t)_m;
 }
 
 fn os_make_exec(ptr: int64_t, size: int64_t) -> int64_t {
@@ -590,9 +591,11 @@ fn env_get(name: char*, fallback: char*) -> char* {
     return v ? v : (fallback ? fallback : "");
 }
 
+bool sdp_csprng(uint8_t* out, size_t n);
 fn rng_bytes(out: uint8_t*, len: int64_t) -> bool {
-    if (!out || len <= 0) return false;
-    FILE* f = fopen("/dev/urandom", "rb");
+if (!out || len <= 0) return false;
+return sdp_csprng(out, (size_t)len);
+FILE* f = fopen("/dev/urandom", "rb");
     if (!f) return false;
     size_t got = fread(out, 1, (size_t)len, f);
     fclose(f);

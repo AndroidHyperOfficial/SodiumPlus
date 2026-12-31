@@ -1,5 +1,6 @@
 // WebSod Audio Engine (WSOD_CAP_AUDIO gated: 16-voice synth, ADSR, biquad, hardened WAV)
 import websod;
+typedef float waud_f32;
 #include <math.h>
 #include <dlfcn.h>
 
@@ -25,7 +26,7 @@ struct WaudBiquad {
 }
 struct WaudMix {
     sample_rate: int32_t, channels: int32_t, frames: int64_t, master_gain: double,
-    samples: float*, voices: WaudVoice[WAUD_MAX_VOICES], voice_cnt: int, rng: uint32_t,
+    samples: waud_f32*, voices: WaudVoice[WAUD_MAX_VOICES], voice_cnt: int, rng: uint32_t,
 }
 
 static uint32_t wa_rnd(uint32_t* s) {
@@ -70,7 +71,7 @@ fn waud_biquad_init(bq: WaudBiquad*, mode: int, sr: int32_t, fc: double, q: doub
     else { bq->b0 = al / a0; bq->b1 = 0.0; bq->b2 = -al / a0; }
     bq->a1 = (-2.0 * cw) / a0; bq->a2 = (1.0 - al) / a0;
 }
-fn waud_biquad_apply(bq: WaudBiquad*, s: float*, frames: int64_t, ch: int32_t) {
+fn waud_biquad_apply(bq: WaudBiquad*, s: waud_f32*, frames: int64_t, ch: int32_t) {
     for (int64_t i = 0; i < frames; i++) {
         double xl = s[i*ch]; double yl = bq->b0*xl + bq->z1_l;
         bq->z1_l = bq->b1*xl - bq->a1*yl + bq->z2_l; bq->z2_l = bq->b2*xl - bq->a2*yl;
@@ -118,7 +119,7 @@ fn waud_render(m: WaudMix*, caps: uint32_t) -> bool {
 }
 fn waud_write_wav(path: char*, m: WaudMix*, caps: uint32_t) -> bool {
     if ((caps & WSOD_CAP_AUDIO) == 0u || !m || !m->samples || !path) return false;
-    uint32_t dsz = (uint32_t)((uint64_t)m->frames * (uint64_t)m->channels * 2ULL);
+    uint64_t _d64 = (uint64_t)m->frames * (uint64_t)m->channels * 2ULL; if (_d64 > 0xFFFFFFDBULL) return false; uint32_t dsz = (uint32_t)_d64;
     ByteBuf b = ByteBuf_new(44 + (int64_t)dsz);
     ByteBuf_u8(&b,'R');ByteBuf_u8(&b,'I');ByteBuf_u8(&b,'F');ByteBuf_u8(&b,'F');ByteBuf_u32_le(&b,36u+dsz);
     ByteBuf_u8(&b,'W');ByteBuf_u8(&b,'A');ByteBuf_u8(&b,'V');ByteBuf_u8(&b,'E');
@@ -127,7 +128,7 @@ fn waud_write_wav(path: char*, m: WaudMix*, caps: uint32_t) -> bool {
     ByteBuf_u32_le(&b,(uint32_t)m->sample_rate*(uint32_t)m->channels*2u);ByteBuf_u16_le(&b,m->channels*2);ByteBuf_u16_le(&b,16);
     ByteBuf_u8(&b,'d');ByteBuf_u8(&b,'a');ByteBuf_u8(&b,'t');ByteBuf_u8(&b,'a');ByteBuf_u32_le(&b,dsz);
     for (int64_t i = 0; i < m->frames * m->channels; i++) {
-        float fv = m->samples[i]; if (fv > 1.0) fv = 1.0; if (fv < -1.0) fv = -1.0;
+        float fv = m->samples[i]; if (!isfinite(fv)) fv = 0.0; if (fv > 1.0) fv = 1.0; if (fv < -1.0) fv = -1.0;
         ByteBuf_u16_le(&b, (uint16_t)(int16_t)(fv * 32767.0));
     }
     int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW, 0644);
@@ -137,9 +138,9 @@ fn waud_write_wav(path: char*, m: WaudMix*, caps: uint32_t) -> bool {
 }
 fn waud_read_wav(path: char*, out: WaudMix*) -> bool {
     int fd = open(path, O_RDONLY|O_NOFOLLOW); if (fd < 0) return false;
-    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<44 || 0) { close(fd); return false; }
+    struct stat st; if (fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<44 || st.st_size>(64L*1024L*1024L)) { close(fd); return false; }
     size_t sz = (size_t)st.st_size; uint8_t* raw = (uint8_t*)malloc(sz); if (!raw) { close(fd); return false; }
-    if ((size_t)read(fd,raw,sz) != sz) { free(raw); close(fd); return false; } close(fd);
+    if (!sdp_read_exact(fd,raw,sz)) { free(raw); close(fd); return false; } close(fd);
     if (memcmp(raw,"RIFF",4)!=0 || memcmp(raw+8,"WAVE",4)!=0) { free(raw); return false; }
     int32_t fmt=0,ch=0,sr=0,bps=0; uint64_t off=12,dof=0; uint32_t dsz=0;
     while (off + 8 <= sz) {
@@ -185,11 +186,11 @@ fn waud_selftest(void) -> int {
     if (!waud_render(&m, WSOD_CAP_AUDIO)) { waud_mix_free(&m); return 1; }
     WaudBiquad bq; waud_biquad_init(&bq, WAUD_FILT_LP, 44100, 2000.0, 0.707);
     waud_biquad_apply(&bq, m.samples, m.frames, m.channels);
-    char wp[] = "/tmp/.waud_XXXXXX"; int fd = mkstemp(wp); if (fd < 0) { waud_mix_free(&m); return 1; } close(fd);
+    char wp[512]; int fd = sdp_tmp_mkstemp("waud", wp, sizeof(wp)); if (fd < 0) { waud_mix_free(&m); fprintf(stderr, "[websod-audio] temp file failed\n"); return 1; } close(fd);
     bool ok = waud_write_wav(wp, &m, WSOD_CAP_AUDIO); WaudMix dec;
     if (ok) ok = waud_read_wav(wp, &dec);
     unlink(wp); waud_mix_free(&m);
-    if (!ok || dec.frames != 11025) { if (ok) waud_mix_free(&dec); return 1; }
+    if (!ok || dec.frames != 11025) { fprintf(stderr, "[websod-audio] WAV fail ok=%d frames=%lld\n", (int)ok, ok ? (long long)dec.frames : -1LL); if (ok) waud_mix_free(&dec); return 1; }
     waud_mix_free(&dec);
     printf("[websod-audio] selftest OK (cap-gate, synth, biquad, WAV roundtrip)\n"); return 0;
 }

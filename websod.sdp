@@ -146,6 +146,7 @@ fn wsod_aes_encrypt_block(in_blk: uint8_t*, rk: uint8_t*, nr: int, out_blk: uint
         for (int i = 0; i < 16; i++) s[i] ^= rk[off + i];
     }
     memcpy(out_blk, s, 16);
+sdp_memzero_strict(s, sizeof(s));
 }
 
 fn wsod_aes_ctr_xor(data: uint8_t*, len: int64_t, key: uint8_t*, key_bytes: int, nonce12: uint8_t*, ctr_start: uint32_t) {
@@ -282,7 +283,9 @@ fn wsod_pack(out_path: char*, suite: uint32_t, caps: uint32_t, ui_ast: ByteBuf*,
     if (suite == WSOD_CIPHER_AES128_LEGACY) {
         fprintf(stderr, "[websod] warning: AES-128-GCM is legacy mode; prefer AES-256-GCM\n");
     }
-    if (suite == 0u) suite = WSOD_CIPHER_AES256_DEFAULT;
+    if (!ui_ast || !key_buf || !nonce12 || !out_path) return false;
+if (ui_ast->len < 0 || (uint64_t)ui_ast->len > 0xFFFFFFFFULL) return false;
+if (suite == 0u) suite = WSOD_CIPHER_AES256_DEFAULT;
     int64_t plen = ui_ast->len;
     uint8_t* payload = (uint8_t*)malloc((size_t)plen + 1);
     if (!payload) return false;
@@ -312,15 +315,15 @@ fn wsod_pack(out_path: char*, suite: uint32_t, caps: uint32_t, ui_ast: ByteBuf*,
     memcpy(raw, hdr, 36);
     if (plen > 0) memcpy(raw + 36, payload, (size_t)plen);
     memcpy(raw + 36 + plen, tag, 16);
-    bool ok_w = wsod_write_file0644(out_path, raw, tot);
-    free(payload); free(raw);
+    bool ok_w = sdp_write_file_atomic(out_path, raw, (size_t)tot, 0644);
+    sdp_memzero_strict(payload, (size_t)plen + 1); free(payload); free(raw);
     return ok_w;
 }
 
 fn wsod_unpack(path: char*, key_buf: uint8_t*, out_buf: ByteBuf*, out_caps: uint32_t*, out_suite: uint32_t*) -> bool {
     FILE* f = fopen(path, "rb"); if (!f) return false;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz < 52) { fclose(f); return false; }
+    if (sz < 52 || sz > (128L * 1024L * 1024L)) { fclose(f); return false; }
     uint8_t* raw = (uint8_t*)malloc((size_t)sz);
     if (!raw) { fclose(f); return false; }
     if ((long)fread(raw, 1, (size_t)sz, f) != sz) { free(raw); fclose(f); return false; }
@@ -342,7 +345,7 @@ fn wsod_unpack(path: char*, key_buf: uint8_t*, out_buf: ByteBuf*, out_caps: uint
     if (out_caps) *out_caps = caps;
     if (out_suite) *out_suite = suite;
     *out_buf = ByteBuf_new((int64_t)plen + 1);
-    for (uint32_t i = 0; i < plen; i++) ByteBuf_u8(out_buf, payload[i]);
+    if (plen > 0 && out_buf->data) { memcpy(out_buf->data, payload, (size_t)plen); out_buf->len = (int64_t)plen; }
     free(raw);
     return true;
 }

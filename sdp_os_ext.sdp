@@ -236,7 +236,7 @@ fn ox_compile_os(src_path: char*, out_path: char*, os_name: char*, arch: char*) 
     }
     if (strcmp(os_name, "ios") == 0) {
         printf("[os] emitted iOS ARM64 Mach-O stub -> %s (sign with ldid/codesign on macOS)\n", out_path);
-        return ox_emit_wasm(src_path, out_path, 0) ? 2 : 1; // handled below in main dispatch via ost_emit_macho64
+        return 2;
     }
     return 2; // not handled here
 }

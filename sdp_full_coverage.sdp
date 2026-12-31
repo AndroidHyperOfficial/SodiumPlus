@@ -436,7 +436,7 @@ static bool fc_emit_mipsel_full(FcProg* p, char* out_path) {
         } else if (o->op == FC_BRZ) {
             mips_ld(&c, 8, o->a);
             if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 2; }
-            ByteBuf_u32_le(&c, 0x11000000u); ByteBuf_u32_le(&c, 0);
+            ByteBuf_u32_le(&c, 0x11000000u | (8u << 21)); ByteBuf_u32_le(&c, 0);
         } else if (o->op == FC_ARG && o->d < 4) { mips_ld(&c, 4 + o->d, o->a); }
         else if (o->op == FC_CALL) {
             if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = fc_find_fn_lbl(p, o->sym); p_kind[pc++] = 1; }
@@ -535,7 +535,9 @@ static bool fc_emit_la64_full(FcProg* p, char* out_path) {
             la_ld(&c, 12, o->a); la_ld(&c, 13, o->b);
             if (o->ex == 2) ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (13u << 10) | (12u << 5) | 14u));
             else if (o->ex == 4) ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (12u << 10) | (13u << 5) | 14u));
-            else { ByteBuf_u32_le(&c, (int64_t)(0x00158000u | (13u << 10) | (12u << 5) | 14u)); ByteBuf_u32_le(&c, (int64_t)(0x02400000u | (1u << 10) | (14u << 5) | 14u)); }
+            else if (o->ex == 3) { ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (12u << 10) | (13u << 5) | 14u)); ByteBuf_u32_le(&c, (int64_t)(0x03C00400u | (14u << 5) | 14u)); }
+else if (o->ex == 5) { ByteBuf_u32_le(&c, (int64_t)(0x00120000u | (13u << 10) | (12u << 5) | 14u)); ByteBuf_u32_le(&c, (int64_t)(0x03C00400u | (14u << 5) | 14u)); }
+else { ByteBuf_u32_le(&c, (int64_t)(0x00158000u | (13u << 10) | (12u << 5) | 14u)); ByteBuf_u32_le(&c, (int64_t)(0x02800000u | (1u << 10) | (14u << 5) | 14u)); if (o->ex == 1) ByteBuf_u32_le(&c, (int64_t)(0x03C00400u | (14u << 5) | 14u)); }
             la_st(&c, 14, o->d);
         } else if (o->op == FC_JMP) {
             if (pc < 512) { p_off[pc] = c.len; p_lbl[pc] = o->d; p_kind[pc++] = 0; }
@@ -722,9 +724,7 @@ static bool fc_emit_sparc64_full(FcProg* p, char* out_path) {
         } else if (o->op == FC_IMM) {
             fc_u32_be(&c, 0x03000000u | (((uint32_t)o->imm >> 10) & 0x3FFFFFu));
             fc_u32_be(&c, 0x82106000u | ((uint32_t)o->imm & 0x3FFu));
-            fc_u32_be(&c, 0xC277A7FFu & 0xFFFFE000u); // placeholder replaced below
-            c.len -= 4;
-            fc_u32_be(&c, 0xC277A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));
+            fc_u32_be(&c, 0xC277A000u | ((uint32_t)(2047 - (o->d + 1) * 8) & 0x1FFFu));
         } else if (o->op == FC_MOV) {
             fc_u32_be(&c, 0xC25FA000u | ((uint32_t)(-(o->a + 1) * 8) & 0x1FFFu));
             fc_u32_be(&c, 0xC277A000u | ((uint32_t)(-(o->d + 1) * 8) & 0x1FFFu));

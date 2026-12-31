@@ -106,7 +106,7 @@ fn wsod2sdp_convert(in_wsod: char*, hex_key: char*, out_sdp: char*) -> int {
                 uint32_t c   = (ins >> 24) & 0xFFu;
                 int32_t sbx  = (int32_t)((ins >> 16) & 0xFFFFu);
                 if (sbx >= 32768) sbx -= 65536;
-                if (op == 0x03u || op == 0x14u || op == 0x30u || op == 0x31u) {
+                if (op == 0x03u || op == 0x14u || op == 0x30u || op == 0x31u || op == 0x32u) {
                     fprintf(out, "    code_%d[%u] = 0x%08xu; // %02u: %s r%u, %d\n", code_blk, k, ins, k, w2s_op_name(op), a, sbx);
                 } else {
                     fprintf(out, "    code_%d[%u] = 0x%08xu; // %02u: %s r%u, r%u, r%u\n", code_blk, k, ins, k, w2s_op_name(op), a, b, c);

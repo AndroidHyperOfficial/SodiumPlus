@@ -53,8 +53,7 @@ fn wgfx_parse_res(spec: char*, out_w: int32_t*, out_h: int32_t*) -> bool {
     const char* xp = strchr(spec, 'x');
     if (!xp) xp = strchr(spec, 'X');
     if (xp) {
-        int w = atoi(spec);
-        int h = atoi(xp + 1);
+        char* _e1 = 0; char* _e2 = 0; long _lw = strtol(spec, &_e1, 10); long _lh = strtol(xp + 1, &_e2, 10); if (!_e1 || _e1 != xp || !_e2 || *_e2 != '\0') return false; int w = (int)_lw; int h = (int)_lh;
         if (w >= 16 && w <= 15360 && h >= 16 && h <= 8640) { *out_w = w; *out_h = h; return true; }
     }
     return false;
@@ -143,6 +142,8 @@ static uint32_t wgfx_glyph_mask(char ch) {
     if (ch == '-') return 0x002; if (ch == '+') return 0x082; if (ch == '_') return 0x004;
     if (ch == '[') return 0x02D; if (ch == ']') return 0x055; if (ch == '!') return 0x080;
     if (ch == '/') return 0x200; if (ch == ':') return 0x080; if (ch == '.') return 0x004;
+if (ch == '?') return 0x093; if (ch == '%') return 0x209; if (ch == ',') return 0x004;
+if (ch == '(') return 0x02D; if (ch == ')') return 0x055; if (ch == '=') return 0x006;
     return 0;
 }
 
@@ -200,6 +201,7 @@ static void wgfx_render_strip(uint32_t* strip, int fw, int fh, int y0, int sh, c
         uint32_t kind = (uint32_t)payload[off];
         uint32_t tlen = wsod_ld32_le(payload + off + 9);
         if (off + 13 + (int64_t)tlen > plen) break;
+if (cur_y >= y0 + sh) break;
         if (kind != WSOD_NODE_CODE) {
             char txt[96]; uint32_t cn = tlen > 90u ? 90u : tlen;
             memcpy(txt, payload + off + 13, (size_t)cn); txt[cn] = '\0';
@@ -409,7 +411,7 @@ fn wgfx_gen_android_bridge(dir: char*) -> int {
     fputs("        unsigned int* dst = (unsigned int*)buf.bits;\n", f);
     fputs("        int ch = h < buf.height ? h : buf.height;\n", f);
     fputs("        int cw = w < buf.width ? w : buf.width;\n", f);
-    fputs("        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) dst[y * buf.stride + x] = argb[y * w + x];\n", f);
+    fputs("        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) { unsigned int p = argb[y * w + x]; dst[y * buf.stride + x] = ((p >> 16) & 255u) | (p & 0xFF00FF00u) | ((p & 255u) << 16); }\n", f);
     fputs("        ANativeWindow_unlockAndPost(win);\n    }\n}\n#endif\n", f);
     fclose(f);
     printf("wrote Android SurfaceView bridge: %s\n", p);

@@ -1,0 +1,164 @@
+// SWP/3.0 Strict E2EE: Hybrid X25519+ML-KEM-1024 (fail-closed), Ed25519 zero-CA,
+// 4-key directional dual-AEAD (ChaCha20-Poly1305+AES-256-GCM), full-duplex double-ratchet,
+// channel binding, PADME padding, sealed-sender E2EE envelopes & mlock key hygiene.
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define SWP3_MAGIC "SWP3"
+#define SWP3_MAX_PLAIN (4u*1024u*1024u)
+#define SWP3_EPOCH_FRAMES 4096ULL
+#define SWP3_FLG_DATA 0x01u
+typedef struct { uint8_t k_tx_cc[32],k_tx_aes[32],k_rx_cc[32],k_rx_aes[32],tr_hash[64],chan_bind[32]; uint64_t tx_seq,rx_seq,epoch; bool active,pq_hybrid; } Swp3Sess;
+static void swp3_u64le(uint8_t o[8],uint64_t v){for(int i=0;i<8;i++)o[i]=(uint8_t)(v>>(i*8));}
+static uint64_t swp3_r64le(const uint8_t p[8]){uint64_t v=0;for(int i=0;i<8;i++)v|=((uint64_t)p[i])<<(i*8);return v;}
+static size_t swp3_padme(size_t n){if(n<128)return 128;size_t e=0,t=n;while(t>>=1)e++;size_t s=0,te=e;while(te>>=1)s++;size_t m=(1ULL<<(e>s?e-s:0))-1ULL;size_t r=(n+m)&~m;return r>SWP3_MAX_PLAIN?n:r;}
+static bool swp3_ed_gen(void** out,uint8_t pub[32]){
+if(!sdp_evp_ready())return false;
+void*(*kg)(void*,const char*,const char*,...)=dlsym(g_sdp_evp.lib,"EVP_PKEY_Q_keygen");
+int(*gp)(const void*,uint8_t*,size_t*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_get_raw_public_key");
+void(*pf)(void*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_free");
+if(!kg||!gp||!pf)return false;
+void* pk=kg(0,0,"ED25519");size_t l=32;
+if(!pk||gp(pk,pub,&l)!=1||l!=32){if(pk)pf(pk);return false;}
+*out=pk;return true;}
+static bool swp3_ed_sign(void* pk,const uint8_t* m,size_t ml,uint8_t sig[64]){
+if(!pk||!sdp_evp_ready())return false;
+void*(*mc)(void)=dlsym(g_sdp_evp.lib,"EVP_MD_CTX_new");void(*mf)(void*)=dlsym(g_sdp_evp.lib,"EVP_MD_CTX_free");
+int(*si)(void*,void*,const void*,void*,void*)=dlsym(g_sdp_evp.lib,"EVP_DigestSignInit");
+int(*sg)(void*,uint8_t*,size_t*,const uint8_t*,size_t)=dlsym(g_sdp_evp.lib,"EVP_DigestSign");
+if(!mc||!mf||!si||!sg)return false;
+void* cx=mc();size_t sl=64;bool ok=cx&&si(cx,0,0,0,pk)==1&&sg(cx,sig,&sl,m,ml)==1&&sl==64;if(cx)mf(cx);return ok;}
+static bool swp3_ed_ver(const uint8_t pub[32],const uint8_t* m,size_t ml,const uint8_t sig[64]){
+if(!sdp_evp_ready())return false;
+void*(*np)(int,void*,const uint8_t*,size_t)=dlsym(g_sdp_evp.lib,"EVP_PKEY_new_raw_public_key");
+void*(*mc)(void)=dlsym(g_sdp_evp.lib,"EVP_MD_CTX_new");void(*mf)(void*)=dlsym(g_sdp_evp.lib,"EVP_MD_CTX_free");
+void(*pf)(void*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_free");
+int(*vi)(void*,void*,const void*,void*,void*)=dlsym(g_sdp_evp.lib,"EVP_DigestVerifyInit");
+int(*vr)(void*,const uint8_t*,size_t,const uint8_t*,size_t)=dlsym(g_sdp_evp.lib,"EVP_DigestVerify");
+if(!np||!mc||!mf||!pf||!vi||!vr)return false;
+void* pk=np(1087,0,pub,32);if(!pk)return false;
+void* cx=mc();bool ok=cx&&vi(cx,0,0,0,pk)==1&&vr(cx,sig,64,m,ml)==1;if(cx)mf(cx);pf(pk);return ok;}
+fn swp3_session_wipe(s:Swp3Sess*){sdp_secret_unlock_wipe(s,sizeof(Swp3Sess));}
+fn swp3_derive(s:Swp3Sess*,is_cli:bool,psk64:uint8_t*,x_ss32:uint8_t*,pq_ss:uint8_t*,pq_len:size_t,tr:uint8_t*,tr_len:size_t,req_pq:bool)->bool{
+if(!s||!psk64||!x_ss32||!tr||tr_len==0)return false;
+if(req_pq&&(!pq_ss||pq_len<32))return false;
+uint8_t th[64];if(!sdp_sha512_evp(tr,tr_len,th))return false;
+uint8_t ikm[256];size_t il=0;memcpy(ikm,psk64,64);il+=64;memcpy(ikm+il,x_ss32,32);il+=32;
+if(pq_ss&&pq_len>=32&&pq_len<=64){memcpy(ikm+il,pq_ss,pq_len);il+=pq_len;}
+uint8_t okm[160];const char* inf="SWP3-E2EE-HYBRID-4KEY";
+bool ok=sdp_hkdf_sha256(th,64,ikm,il,(uint8_t*)inf,strlen(inf),okm,sizeof(okm));
+sdp_memzero_strict(ikm,sizeof(ikm));if(!ok){sdp_memzero_strict(okm,sizeof(okm));return false;}
+sdp_secret_lock(s,sizeof(Swp3Sess));
+if(is_cli){memcpy(s->k_tx_cc,okm,32);memcpy(s->k_tx_aes,okm+32,32);memcpy(s->k_rx_cc,okm+64,32);memcpy(s->k_rx_aes,okm+96,32);}
+else{memcpy(s->k_rx_cc,okm,32);memcpy(s->k_rx_aes,okm+32,32);memcpy(s->k_tx_cc,okm+64,32);memcpy(s->k_tx_aes,okm+96,32);}
+memcpy(s->chan_bind,okm+128,32);sdp_memzero_strict(okm,sizeof(okm));memcpy(s->tr_hash,th,64);
+s->tx_seq=1ULL;s->rx_seq=1ULL;s->epoch=1ULL;s->pq_hybrid=(pq_ss&&pq_len>=32);s->active=true;return true;}
+static bool swp3_ratchet(uint8_t kcc[32],uint8_t kaes[32],const uint8_t th[64],uint64_t sq,uint64_t ep){
+uint8_t salt[80],ikm[64],okm[64];memcpy(salt,th,64);swp3_u64le(salt+64,sq);swp3_u64le(salt+72,ep);
+memcpy(ikm,kcc,32);memcpy(ikm+32,kaes,32);const char* inf="SWP3-DOUBLE-RATCHET";
+bool ok=sdp_hkdf_sha256(salt,80,ikm,64,(uint8_t*)inf,strlen(inf),okm,64);
+sdp_memzero_strict(ikm,64);sdp_memzero_strict(salt,80);if(ok){memcpy(kcc,okm,32);memcpy(kaes,okm+32,32);}sdp_memzero_strict(okm,64);return ok;}
+fn swp3_seal(s:Swp3Sess*,dir:uint8_t,pt:uint8_t*,rlen:size_t,out:ByteBuf*)->bool{
+if(!s||!s->active||!out||rlen>SWP3_MAX_PLAIN)return false;
+if((s->tx_seq%SWP3_EPOCH_FRAMES)==0ULL){s->epoch++;if(!swp3_ratchet(s->k_tx_cc,s->k_tx_aes,s->tr_hash,s->tx_seq,s->epoch))return false;}
+size_t plen=swp3_padme(rlen);uint8_t* buf=(uint8_t*)calloc(1,plen+16);uint8_t* oct=(uint8_t*)malloc(plen+16);
+if(!buf||!oct){free(buf);free(oct);return false;}
+if(rlen>0&&pt)memcpy(buf,pt,rlen);
+uint8_t hdr[29];memcpy(hdr,SWP3_MAGIC,4);swp3_u64le(hdr+4,s->tx_seq);swp3_u64le(hdr+12,s->epoch);hdr[20]=dir;
+for(int i=0;i<4;i++){hdr[21+i]=(uint8_t)(plen>>(i*8));hdr[25+i]=(uint8_t)(rlen>>(i*8));}
+uint8_t nc[12]={0},na[12]={0},tc[16],ta[16];swp3_u64le(nc,s->tx_seq);nc[8]=dir;nc[9]=0xD1u;swp3_u64le(na,s->tx_seq);na[8]=dir;na[9]=0xA3u;
+bool ok=sdp_aead_seal_ct(true,s->k_tx_cc,nc,hdr,29,buf,plen,buf,tc);
+if(ok){memcpy(buf+plen,tc,16);ok=sdp_aead_seal_ct(false,s->k_tx_aes,na,hdr,29,buf,plen+16,oct,ta);}
+if(ok){ByteBuf_ensure(out,(int64_t)(29+plen+32));memcpy(out->data+out->len,hdr,29);out->len+=29;memcpy(out->data+out->len,oct,plen+16);out->len+=(int64_t)(plen+16);memcpy(out->data+out->len,ta,16);out->len+=16;ok=swp3_ratchet(s->k_tx_cc,s->k_tx_aes,s->tr_hash,s->tx_seq,s->epoch);s->tx_seq++;}
+sdp_memzero_strict(buf,plen+16);sdp_memzero_strict(oct,plen+16);free(buf);free(oct);return ok;}
+fn swp3_open(s:Swp3Sess*,dir:uint8_t,f:uint8_t*,flen:size_t,out:ByteBuf*)->bool{
+if(!s||!s->active||!f||!out||flen<61||memcmp(f,SWP3_MAGIC,4)!=0||f[20]!=dir)return false;
+uint64_t sq=swp3_r64le(f+4),ep=swp3_r64le(f+12);if(sq!=s->rx_seq)return false;
+uint64_t exp_ep=(s->rx_seq%SWP3_EPOCH_FRAMES)==0ULL?s->epoch+1ULL:s->epoch;if(ep!=exp_ep)return false;
+size_t plen=(size_t)f[21]|((size_t)f[22]<<8)|((size_t)f[23]<<16)|((size_t)f[24]<<24);
+size_t rlen=(size_t)f[25]|((size_t)f[26]<<8)|((size_t)f[27]<<16)|((size_t)f[28]<<24);
+if(plen>SWP3_MAX_PLAIN||rlen>plen||29ULL+(uint64_t)plen+32ULL!=(uint64_t)flen)return false;
+if(exp_ep!=s->epoch&&!swp3_ratchet(s->k_rx_cc,s->k_rx_aes,s->tr_hash,sq,exp_ep))return false;
+uint8_t nc[12]={0},na[12]={0};swp3_u64le(nc,sq);nc[8]=dir;nc[9]=0xD1u;swp3_u64le(na,sq);na[8]=dir;na[9]=0xA3u;
+uint8_t* mid=(uint8_t*)malloc(plen+16);uint8_t* pt=(uint8_t*)malloc(plen+1);if(!mid||!pt){free(mid);free(pt);return false;}
+bool ok=sdp_aead_open_ct(false,s->k_rx_aes,na,f,29,f+29,plen+16,f+29+plen+16,mid);
+if(ok)ok=sdp_aead_open_ct(true,s->k_rx_cc,nc,f,29,mid,plen,mid+plen,pt);
+if(ok){ByteBuf_ensure(out,(int64_t)rlen);if(rlen>0)memcpy(out->data+out->len,pt,rlen);out->len+=(int64_t)rlen;s->epoch=exp_ep;ok=swp3_ratchet(s->k_rx_cc,s->k_rx_aes,s->tr_hash,sq,s->epoch);s->rx_seq++;}
+sdp_memzero_strict(mid,plen+16);sdp_memzero_strict(pt,plen+1);free(mid);free(pt);return ok;}
+fn swp3_e2ee_seal(sender_ed_pk:void*,sender_ed_pub:uint8_t*,recip_x_pub:uint8_t*,msg:uint8_t*,mlen:size_t,ttl_sec:uint64_t,out:ByteBuf*)->bool{
+if(!sender_ed_pk||!sender_ed_pub||!recip_x_pub||!out||mlen>SWP3_MAX_PLAIN-64)return false;
+void* eph=0;uint8_t eph_pub[32],ss[32],nonce[12];
+void(*pf)(void*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_free");
+if(!sdp_csprng(nonce,12)||!swp2n_x25519_gen(&eph,eph_pub)||!swp2n_x25519_ss(eph,recip_x_pub,ss)){if(eph&&pf)pf(eph);return false;}
+if(pf)pf(eph);
+uint64_t now_u=(uint64_t)time(0),exp_u=now_u+(ttl_sec?ttl_sec:3600ULL);
+size_t ilen=32+mlen,plen=swp3_padme(ilen);
+uint8_t hdr[72];memcpy(hdr,"E2E3",4);swp3_u64le(hdr+4,now_u);swp3_u64le(hdr+12,exp_u);
+memcpy(hdr+20,eph_pub,32);memcpy(hdr+52,nonce,12);
+for(int i=0;i<4;i++){hdr[64+i]=(uint8_t)(plen>>(i*8));hdr[68+i]=(uint8_t)(ilen>>(i*8));}
+uint8_t okm[64];const char* inf="SWP3-E2EE-SEALED-SENDER";
+bool ko=sdp_hkdf_sha256(hdr,72,ss,32,(uint8_t*)inf,strlen(inf),okm,64);sdp_memzero_strict(ss,32);if(!ko)return false;
+uint8_t* inner=(uint8_t*)calloc(1,plen+16);uint8_t* outer=(uint8_t*)malloc(plen+16);
+if(!inner||!outer){sdp_memzero_strict(okm,64);free(inner);free(outer);return false;}
+memcpy(inner,sender_ed_pub,32);if(mlen>0&&msg)memcpy(inner+32,msg,mlen);
+uint8_t n2[12];memcpy(n2,nonce,12);n2[0]^=0x5Au;uint8_t tc[16],ta[16],sig[64];
+bool ok=sdp_aead_seal_ct(true,okm,nonce,hdr,72,inner,plen,inner,tc);
+if(ok){memcpy(inner+plen,tc,16);ok=sdp_aead_seal_ct(false,okm+32,n2,hdr,72,inner,plen+16,outer,ta);}
+sdp_memzero_strict(okm,64);sdp_memzero_strict(inner,plen+16);free(inner);
+if(ok){size_t sl=72+plen+32;uint8_t* sb=(uint8_t*)malloc(sl);if(!sb)ok=false;else{memcpy(sb,hdr,72);memcpy(sb+72,outer,plen+16);memcpy(sb+72+plen+16,ta,16);ok=swp3_ed_sign(sender_ed_pk,sb,sl,sig);if(ok){ByteBuf_ensure(out,(int64_t)(sl+64));memcpy(out->data+out->len,sb,sl);out->len+=(int64_t)sl;memcpy(out->data+out->len,sig,64);out->len+=64;}free(sb);}}
+free(outer);return ok;}
+fn swp3_e2ee_open(recip_x_pk:void*,exp_ed_pub:uint8_t*,env:uint8_t*,elen:size_t,out:ByteBuf*)->bool{
+if(!recip_x_pk||!exp_ed_pub||!env||!out||elen<296||memcmp(env,"E2E3",4)!=0)return false;
+if((uint64_t)time(0)>swp3_r64le(env+12))return false;
+size_t plen=(size_t)env[64]|((size_t)env[65]<<8)|((size_t)env[66]<<16)|((size_t)env[67]<<24);
+size_t ilen=(size_t)env[68]|((size_t)env[69]<<8)|((size_t)env[70]<<16)|((size_t)env[71]<<24);
+if(plen>SWP3_MAX_PLAIN||ilen>plen||ilen<32||72ULL+plen+96ULL!=elen)return false;
+if(!swp3_ed_ver(exp_ed_pub,env,elen-64,env+elen-64))return false;
+uint8_t ss[32],okm[64];if(!swp2n_x25519_ss(recip_x_pk,env+20,ss))return false;
+const char* inf="SWP3-E2EE-SEALED-SENDER";
+bool ko=sdp_hkdf_sha256(env,72,ss,32,(uint8_t*)inf,strlen(inf),okm,64);sdp_memzero_strict(ss,32);if(!ko)return false;
+uint8_t n2[12];memcpy(n2,env+52,12);n2[0]^=0x5Au;
+uint8_t* mid=(uint8_t*)malloc(plen+16);uint8_t* pt=(uint8_t*)malloc(plen+1);
+if(!mid||!pt){sdp_memzero_strict(okm,64);free(mid);free(pt);return false;}
+bool ok=sdp_aead_open_ct(false,okm+32,n2,env,72,env+72,plen+16,env+72+plen+16,mid);
+if(ok)ok=sdp_aead_open_ct(true,okm,env+52,env,72,mid,plen,mid+plen,pt);
+sdp_memzero_strict(okm,64);
+if(ok)ok=sdp_ct_eq(pt,exp_ed_pub,32);
+if(ok){size_t ml=ilen-32;ByteBuf_ensure(out,(int64_t)ml);if(ml>0)memcpy(out->data+out->len,pt+32,ml);out->len+=(int64_t)ml;}
+sdp_memzero_strict(mid,plen+16);sdp_memzero_strict(pt,plen+1);free(mid);free(pt);return ok;}
+fn swp3_e2ee_selftest(void)->int{
+if(!sdp_evp_ready()){printf("[swp3] FAIL: OpenSSL 3 missing\n");return 1;}
+uint8_t psk[64],xss[32],pq[32],tr[]="SWP3-TEST";
+if(!sdp_csprng(psk,64)||!sdp_csprng(xss,32)||!sdp_csprng(pq,32))return 1;
+Swp3Sess c,sv,bd;memset(&c,0,sizeof(c));memset(&sv,0,sizeof(sv));memset(&bd,0,sizeof(bd));
+bool ok=swp3_derive(&c,true,psk,xss,pq,32,tr,sizeof(tr),true)&&swp3_derive(&sv,false,psk,xss,pq,32,tr,sizeof(tr),true);
+ok=ok&&sdp_ct_eq(c.chan_bind,sv.chan_bind,32)&&!swp3_derive(&bd,true,psk,xss,0,0,tr,sizeof(tr),true);
+const char* msg="SWP3-ZERO-TRUST-E2EE";
+ByteBuf f1=ByteBuf_new(256),p1=ByteBuf_new(256),f2=ByteBuf_new(256),p2=ByteBuf_new(256);
+ok=ok&&swp3_seal(&c,SWP3_FLG_DATA,(uint8_t*)msg,strlen(msg),&f1)&&swp3_seal(&sv,2,(uint8_t*)"ACK",3,&f2);
+ok=ok&&swp3_open(&sv,SWP3_FLG_DATA,f1.data,(size_t)f1.len,&p1)&&swp3_open(&c,2,f2.data,(size_t)f2.len,&p2);
+ByteBuf_u8(&p1,0);ok=ok&&strcmp((char*)p1.data,msg)==0&&!swp3_open(&sv,SWP3_FLG_DATA,f1.data,(size_t)f1.len,&p1)&&!swp3_open(&c,SWP3_FLG_DATA,f1.data,(size_t)f1.len,&p1);
+void* se=0;void* rx=0;uint8_t sp[32],rp[32];ok=ok&&swp3_ed_gen(&se,sp)&&swp2n_x25519_gen(&rx,rp);
+ByteBuf ev=ByteBuf_new(512),dc=ByteBuf_new(256);
+ok=ok&&swp3_e2ee_seal(se,sp,rp,(uint8_t*)msg,strlen(msg),60,&ev)&&swp3_e2ee_open(rx,sp,ev.data,(size_t)ev.len,&dc);
+ByteBuf_u8(&dc,0);ok=ok&&strcmp((char*)dc.data,msg)==0;ev.data[75]^=0xFFu;ok=ok&&!swp3_e2ee_open(rx,sp,ev.data,(size_t)ev.len,&dc);
+void(*pf)(void*)=dlsym(g_sdp_evp.lib,"EVP_PKEY_free");if(pf){if(se)pf(se);if(rx)pf(rx);}
+swp3_session_wipe(&c);swp3_session_wipe(&sv);free(f1.data);free(p1.data);free(f2.data);free(p2.data);free(ev.data);free(dc.data);
+printf("[swp3-e2ee] %s (hybrid-PQ, 4-key dual-AEAD, full-duplex ratchet, sealed-sender Ed25519, chan-bind, PADME)\n",ok?"selftest OK":"FAIL");
+return ok?0:1;}
+fn swp3_cli(argc:int,argv:char**)->int{
+if(argc<2||strcmp(argv[1],"selftest")==0)return swp3_e2ee_selftest();
+if(strcmp(argv[1],"fingerprint")==0&&argc>=3){size_t fl=0;uint8_t* raw=sdp_read_file_safe(argv[2],65536,&fl);if(!raw)return 1;uint8_t d[32];sdp_sha256(raw,fl,d);free(raw);printf("sha256(%s): ",argv[2]);for(int i=0;i<32;i++)printf("%02x",d[i]);printf("\n");return 0;}
+if(strcmp(argv[1],"keygen")==0){char* o=argc>=3?argv[2]:"swp3.key";uint8_t k[64];if(!sdp_csprng(k,64))return 1;char hx[129];const char* d="0123456789abcdef";for(int i=0;i<64;i++){hx[i*2]=d[k[i]>>4];hx[i*2+1]=d[k[i]&15];}hx[128]='\n';bool ok=sdp_write_file_atomic(o,(uint8_t*)hx,129,0600);sdp_memzero_strict(k,64);sdp_memzero_strict(hx,129);if(ok)printf("[swp3] wrote %s (0600)\n",o);return ok?0:1;}
+printf("usage: sodiumplus swp3 <selftest|keygen [out]|fingerprint <file>>\n");return 0;}

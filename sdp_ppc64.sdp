@@ -261,8 +261,9 @@ fn p64_emit_soa_add(b: ByteBuf*, rd: int64_t, rs: int64_t, rc: int64_t) {
     ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(lp - b->len) & 0xFFFCu)));
 }
 
+void p64_emit_affine_true_log(ByteBuf* b, int64_t rx, int64_t ri, int64_t lim, int64_t a1_i, int64_t c1_i);
 fn p64_emit_affine_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
-    p64_emit_affine8(b, rx, ri, lim, a1_i, c1_i);
+p64_emit_affine_true_log(b, rx, ri, lim, a1_i, c1_i);
 }
 
 fn p64_emit_affine_true_log(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {

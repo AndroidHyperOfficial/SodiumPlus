@@ -185,7 +185,7 @@ fn sdp_ide_open(start_file: char*) -> int {
             if (cx > 0) { memmove(&lines[cy][cx - 1], &lines[cy][cx], strlen(&lines[cy][cx]) + 1); cx--; dirty = 1; }
             else if (cy > 0) {
                 int pl = (int)strlen(lines[cy - 1]);
-                strncat(lines[cy - 1], lines[cy], 254 - (size_t)pl);
+                if (pl < 254) strncat(lines[cy - 1], lines[cy], 254 - (size_t)pl);
                 for (int i = cy; i < lcnt - 1; i++) strcpy(lines[i], lines[i + 1]);
                 lcnt--; cy--; cx = pl; dirty = 1;
             }

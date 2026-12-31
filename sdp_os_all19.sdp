@@ -17,13 +17,14 @@ fn os_emit_freedos(src_path:char*, out_path:char*) -> bool {
 
     ByteBuf code = ByteBuf_new(1024);
     // mov dx, imm16 (patched); mov ah, 09h; int 21h; mov al, rv; mov ah, 4Ch; int 21h
+    if (want_exe) { ByteBuf_u8(&code, 0x0E); ByteBuf_u8(&code, 0x1F); }
+    int _dxp = (int)code.len + 1;
     uint8_t stub[12] = { 0xBA,0x00,0x00, 0xB4,0x09, 0xCD,0x21, 0xB0,(uint8_t)(rv&0xFF), 0xB4,0x4C, 0xCD };
-    for (int i = 0; i < 11; i++) ByteBuf_u8(&code, stub[i]);
-    ByteBuf_u8(&code, 0xCD); ByteBuf_u8(&code, 0x21);
+    for (int i = 0; i < 12; i++) ByteBuf_u8(&code, stub[i]);
+    ByteBuf_u8(&code, 0x21);
     uint16_t msg_off = (uint16_t)((want_exe ? 0u : 0x0100u) + (uint32_t)code.len);
-    code.data[1] = (uint8_t)(msg_off & 0xFFu);
-    code.data[2] = (uint8_t)((msg_off >> 8) & 0xFFu);
-    for (size_t i = 0; msg[i]; i++) ByteBuf_u8(&code, (uint8_t)msg[i]);
+    code.data[_dxp] = (uint8_t)(msg_off & 0xFFu); code.data[_dxp + 1] = (uint8_t)((msg_off >> 8) & 0xFFu);
+    for (size_t i = 0; msg[i]; i++) ByteBuf_u8(&code, msg[i] == '$' ? '_' : (uint8_t)msg[i]);
     ByteBuf_u8(&code, 13); ByteBuf_u8(&code, 10); ByteBuf_u8(&code, '$');
 
     if (!want_exe) {

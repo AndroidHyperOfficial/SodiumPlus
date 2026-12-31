@@ -911,9 +911,9 @@ fn p_try_sieve_loops(ctx: int) -> int {
         if av >= 0 && (t_kind(ctx, q + 13) == 2 || sv >= 0) {
             p_load_loc(ctx, 0, av); p_load_loc(ctx, 1, kv);
             if bc != 0 { if ctx[3] != 0 { a_imm64(ctx, 2, t_ival(ctx, p + 3)); } else { x_mov_i64(ctx, 2, t_ival(ctx, p + 3)); } }
-            else p_load_loc(ctx, 2, bv);
+            else { p_load_loc(ctx, 2, bv); }
             if t_kind(ctx, q + 13) == 2 { if ctx[3] != 0 { a_imm64(ctx, 3, t_ival(ctx, q + 13)); } else { x_mov_i64(ctx, 3, t_ival(ctx, q + 13)); } }
-            else p_load_loc(ctx, 3, sv);
+            else { p_load_loc(ctx, 3, sv); }
             if ctx[3] != 0 {
                 a_movz(ctx, 12, t_ival(ctx, q + 6) & 255, 0);
                 a_cmp(ctx, 1, 2); let sk = ctx[5]; a_bcc(ctx, 10, 0);

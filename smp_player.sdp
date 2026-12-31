@@ -1,0 +1,196 @@
+// SecureWeb (SWP/1.1) + WebSod (.wsod) Lightweight Media Player with Dynamic SDL2 GUI
+import secureweb;
+import websod_gfx;
+import websod_libs;
+import websod_audio;
+#include <dlfcn.h>
+
+fn swp_player_fetch_to_file(addr: char*, swkey_path: char*, remote_path: char*, local_out: char*) -> bool {
+    uint8_t pin[64];
+    if (!swp_lkey(swkey_path, pin)) { fprintf(stderr, "[swp-player] invalid .swkey\n"); return false; }
+    char host[128] = "127.0.0.1"; int port = 8443;
+    if (!swp_hp(addr, host, 128, &port)) { sdp_memzero(pin, 64); return false; }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    swp_tmo(fd, 10);
+    struct sockaddr_in a; memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1 || connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        close(fd); sdp_memzero(pin, 64); return false;
+    }
+
+    uint8_t nc[12], ec[32], s1[64], es[32], aad[19], ss[32], *ssp = 0;
+    void* cpk = 0; bool hx = false;
+    if (!rng_bytes(nc, 12)) { close(fd); sdp_memzero(pin, 64); return false; }
+    if (swp_xgen(&cpk, ec)) hx = true;
+    else if (!rng_bytes(ec, 32)) { close(fd); sdp_memzero(pin, 64); return false; }
+
+    uint8_t c1[64]; memcpy(c1, "SWP1", 4); memcpy(c1 + 4, nc, 12); memcpy(c1 + 16, ec, 32);
+    wsod_aes_gcm_seal(pin, 32, nc, (uint8_t*)"SWP1-C1", 7, c1 + 16, 32, c1 + 48);
+    swp_sa(fd, c1, 64);
+
+    if (!swp_ra(fd, s1, 64) || memcmp(s1, "SWP1", 4) != 0) {
+        swp_xfree(cpk); close(fd); sdp_memzero(pin, 64); return false;
+    }
+    memcpy(es, s1 + 16, 32); memcpy(aad, "SWP1-S1", 7); memcpy(aad + 7, nc, 12);
+    if (!wsod_aes_gcm_open(pin, 32, s1 + 4, aad, 19, es, 32, s1 + 48)) {
+        swp_xfree(cpk); close(fd); sdp_memzero(pin, 64); return false;
+    }
+    if (hx && swp_xder(cpk, es, ss)) ssp = ss;
+    swp_xfree(cpk);
+
+    SwpSession se; swp_kdf(&se, pin, ec, es, nc, s1 + 4, ssp);
+    sdp_memzero(ss, 32); sdp_memzero(pin, 64);
+
+    ByteBuf rf = ByteBuf_new(256);
+    swp_seal_frame(&se, 1, (uint8_t*)remote_path, (int64_t)strlen(remote_path), &rf);
+    uint8_t rl[4] = { rf.len & 255, (rf.len >> 8) & 255, (rf.len >> 16) & 255, (rf.len >> 24) & 255 };
+    swp_sa(fd, rl, 4); swp_sa(fd, rf.data, (size_t)rf.len); free(rf.data);
+
+    uint8_t fl[4];
+    if (!swp_ra(fd, fl, 4)) { sdp_memzero(&se, sizeof(se)); close(fd); return false; }
+    uint32_t fn = fl[0] | (fl[1] << 8) | (fl[2] << 16) | (fl[3] << 24);
+    if (fn < 33 || fn > 4194304) { sdp_memzero(&se, sizeof(se)); close(fd); return false; }
+
+    uint8_t* fb = (uint8_t*)malloc(fn);
+    if (!fb || !swp_ra(fd, fb, fn)) { free(fb); sdp_memzero(&se, sizeof(se)); close(fd); return false; }
+    ByteBuf pt = ByteBuf_new(fn);
+    bool ok = swp_open_frame(&se, 2, fb, fn, &pt);
+    free(fb); close(fd); sdp_memzero(&se, sizeof(se));
+
+    if (!ok) { free(pt.data); return false; }
+    FILE* out = fopen(local_out, "wb");
+    if (!out) { free(pt.data); return false; }
+    fwrite(pt.data, 1, (size_t)pt.len, out);
+    fclose(out);
+    printf("[swp-player] SWP/1.1 fetched '%s' -> %s (%lld bytes)\n", remote_path, local_out, (long long)pt.len);
+    free(pt.data);
+    return true;
+}
+
+static int swp_dl_sdl2_present(int fw, int fh, uint8_t* payload, int64_t plen, uint32_t* vm_fb) {
+    void* lib = dlopen("libSDL2.so", RTLD_LAZY);
+    if (!lib) lib = dlopen("libSDL2-2.0.so.0", RTLD_LAZY);
+    if (!lib) { fprintf(stderr, "[swp-player] dlopen libSDL2 failed: %s\n", dlerror()); return -1; }
+
+    int (*pSDL_Init)(uint32_t) = (int(*)(uint32_t))dlsym(lib, "SDL_Init");
+    void* (*pSDL_CreateWindow)(const char*, int, int, int, int, uint32_t) = (void*(*)(const char*, int, int, int, int, uint32_t))dlsym(lib, "SDL_CreateWindow");
+    void* (*pSDL_CreateRenderer)(void*, int, uint32_t) = (void*(*)(void*, int, uint32_t))dlsym(lib, "SDL_CreateRenderer");
+    void* (*pSDL_CreateTexture)(void*, uint32_t, int, int, int) = (void*(*)(void*, uint32_t, int, int, int))dlsym(lib, "SDL_CreateTexture");
+    int (*pSDL_UpdateTexture)(void*, const void*, const void*, int) = (int(*)(void*, const void*, const void*, int))dlsym(lib, "SDL_UpdateTexture");
+    int (*pSDL_RenderClear)(void*) = (int(*)(void*))dlsym(lib, "SDL_RenderClear");
+    int (*pSDL_RenderCopy)(void*, void*, const void*, const void*) = (int(*)(void*, void*, const void*, const void*))dlsym(lib, "SDL_RenderCopy");
+    void (*pSDL_RenderPresent)(void*) = (void(*)(void*))dlsym(lib, "SDL_RenderPresent");
+    void (*pSDL_Delay)(uint32_t) = (void(*)(uint32_t))dlsym(lib, "SDL_Delay");
+    int (*pSDL_PollEvent)(void*) = (int(*)(void*))dlsym(lib, "SDL_PollEvent");
+    void (*pSDL_DestroyTexture)(void*) = (void(*)(void*))dlsym(lib, "SDL_DestroyTexture");
+    void (*pSDL_DestroyRenderer)(void*) = (void(*)(void*))dlsym(lib, "SDL_DestroyRenderer");
+    void (*pSDL_DestroyWindow)(void*) = (void(*)(void*))dlsym(lib, "SDL_DestroyWindow");
+    void (*pSDL_Quit)(void) = (void(*)(void))dlsym(lib, "SDL_Quit");
+
+    if (!pSDL_Init || !pSDL_CreateWindow || !pSDL_CreateRenderer || !pSDL_CreateTexture || !pSDL_PollEvent) return -1;
+    if (pSDL_Init(0x00000020u) != 0) return -1;
+
+    // 0x20000000 = SDL_WINDOWPOS_CENTERED, 0x20 = SDL_WINDOW_RESIZABLE
+    void* win = pSDL_CreateWindow("YouTube TV // WebSod Edition", 0x20000000, 0x20000000, fw, fh, 0x20u);
+    void* ren = pSDL_CreateRenderer(win, -1, 0x02u);
+    // 0x16362004 = SDL_PIXELFORMAT_ARGB8888, 1 = SDL_TEXTUREACCESS_STREAMING
+    void* tex = pSDL_CreateTexture(ren, 0x16362004u, 1, fw, fh);
+
+    uint32_t* full = (uint32_t*)malloc((size_t)fw * (size_t)fh * 4u);
+    int exit_code = 0;
+    if (full) {
+        wgfx_render_strip(full, fw, fh, 0, fh, payload, plen, vm_fb);
+        pSDL_UpdateTexture(tex, 0, full, fw * 4);
+        uint8_t ev[64];
+        int running = 1;
+        while (running) {
+            while (pSDL_PollEvent(ev)) {
+                uint32_t type = *(uint32_t*)ev;
+                if (type == 0x100u) { running = 0; exit_code = 0; } // SDL_QUIT
+                if (type == 0x300u) { // SDL_KEYDOWN
+                    int32_t sym = *(int32_t*)(ev + 20);
+                    if (sym == 27 || sym == 'q') { running = 0; exit_code = 0; }
+                    else if (sym == 13) { running = 0; exit_code = 10; } // Enter -> Play!
+                    else if (sym == 1073741903 || sym == 'n') { running = 0; exit_code = 11; } // Right / Next
+                    else if (sym == 1073741904 || sym == 'p') { running = 0; exit_code = 12; } // Left / Prev
+                    else if (sym >= '1' && sym <= '6') { running = 0; exit_code = 20 + (sym - '1'); }
+                }
+            }
+            pSDL_RenderClear(ren);
+            pSDL_RenderCopy(ren, tex, 0, 0);
+            pSDL_RenderPresent(ren);
+            pSDL_Delay(16);
+        }
+        free(full);
+    }
+    if (pSDL_DestroyTexture) pSDL_DestroyTexture(tex);
+    if (pSDL_DestroyRenderer) pSDL_DestroyRenderer(ren);
+    if (pSDL_DestroyWindow) pSDL_DestroyWindow(win);
+    if (pSDL_Quit) pSDL_Quit();
+    return exit_code;
+}
+
+fn swp_player_play_wsod(wsod_path: char*, hex_key: char*, gfx_backend: char*, res_spec: char*, ppm_out: char*) -> int {
+    int32_t fw = 1920; int32_t fh = 1080;
+    if (!wgfx_parse_res(res_spec, &fw, &fh)) { fprintf(stderr, "[swp-player] invalid resolution\n"); return 1; }
+
+    uint8_t key[64]; memset(key, 0, 64);
+    if (wsod_parse_hex(hex_key, key, 64) < 16) { fprintf(stderr, "[swp-player] invalid .wsod hex key\n"); return 1; }
+
+    ByteBuf payload; memset(&payload, 0, sizeof(ByteBuf));
+    uint32_t caps = 0; uint32_t suite = 0;
+    if (!wsod_unpack(wsod_path, key, &payload, &caps, &suite)) {
+        fprintf(stderr, "[swp-player] GCM auth failed for %s\n", wsod_path);
+        return 1;
+    }
+    printf("[swp-player] Unpacked %s | %s | caps=0x%02x | %dx%d (%s)\n",
+           wsod_path, wsod_suite_name(suite), caps, (int)fw, (int)fh, gfx_backend);
+
+    uint32_t fb[WSOD_FB_W * WSOD_FB_H];
+    for (int i = 0; i < WSOD_FB_W * WSOD_FB_H; i++) fb[i] = 0xFF0B0B0Fu;
+
+    int64_t off = 0;
+    while (off + 13 <= payload.len) {
+        uint32_t kind = (uint32_t)payload.data[off];
+        uint32_t tlen = wsod_ld32_le(payload.data + off + 9);
+        if (off + 13 + (int64_t)tlen > payload.len) break;
+        if (kind == WSOD_NODE_CODE && (tlen % 4u) == 0u) {
+            int64_t ni = (int64_t)(tlen / 4u);
+            uint32_t* code = (uint32_t*)malloc((size_t)tlen + 4);
+            for (int64_t k = 0; k < ni; k++) code[k] = wsod_ld32_le(payload.data + off + 13 + k * 4);
+            int64_t rv = 0;
+            wsod_vm_exec(code, ni, caps, 100000ULL, fb, &rv);
+            free(code);
+        }
+        off += 13 + (int64_t)tlen;
+    }
+
+    if (strcmp(gfx_backend, "sdl2") == 0) {
+        int rc = swp_dl_sdl2_present(fw, fh, payload.data, payload.len, fb);
+        free(payload.data);
+        if (rc >= 0) return rc;
+    }
+    int rc = wgfx_present_backend(gfx_backend, fw, fh, payload.data, payload.len, fb, ppm_out);
+    free(payload.data);
+    return rc;
+}
+
+fn main(argc: int, argv: char**) -> int {
+    if (argc < 2) return 0;
+    char* gfx = "soft"; char* res = "1080p"; char* ppm = "";
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--gfx") == 0 && i + 1 < argc) gfx = argv[++i];
+        else if (strcmp(argv[i], "--res") == 0 && i + 1 < argc) res = argv[++i];
+        else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
+    }
+    if (strcmp(argv[1], "local") == 0 && argc >= 4) {
+        return swp_player_play_wsod(argv[2], argv[3], gfx, res, ppm);
+    }
+    if (strcmp(argv[1], "stream") == 0 && argc >= 6) {
+        char* tmp = ".swp_cached.wsod";
+        if (!swp_player_fetch_to_file(argv[2], argv[3], argv[4], tmp)) return 1;
+        return swp_player_play_wsod(tmp, argv[5], gfx, res, ppm);
+    }
+    return 1;
+}

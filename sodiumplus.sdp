@@ -42,6 +42,15 @@ import ws_compiler;
 import sdp_ide;
 import sdp_os_all19;
 import websod_v2_lang;
+import secureweb_e2ee;
+import sdp_opt_max;
+import websod_v3_plus;
+import sodiumplus_v3_ext;
+import websod_v4_mega;
+import secureweb_v4_fortress;
+import sdp_hyper_opt;
+import sodiumplus_v4_suite;
+import sdp_all_arch_opt;
 #include <termios.h>
 
 enum TokenKind {
@@ -430,13 +439,13 @@ impl CompilerState {
                         Lexer_init(&mlx, mbuf);
                         int mcap = 4096;
                         Token* mtoks = (Token*)malloc((size_t)mcap * sizeof(Token));
-                        if (!mtoks) { fclose(mf); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
+                        if (!mtoks) { free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
                         int mcnt = 0;
                         while (1) {
                             if (mcnt >= mcap - 1) {
                                 int ncap = mcap * 2;
                                 Token* nt = (Token*)realloc(mtoks, (size_t)ncap * sizeof(Token));
-                                if (!nt) { free(mtoks); fclose(mf); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
+                                if (!nt) { free(mtoks); free(mbuf); fprintf(stderr, "error: out of memory importing %s\n", mod_name); exit(1); }
                                 mtoks = nt; mcap = ncap;
                             }
                             mtoks[mcnt] = Lexer_next(&mlx);
@@ -746,7 +755,7 @@ impl CompilerState {
                     i += 4;
                     continue;
                 }
-                int is_ptr = 0;
+                int64_t is_ptr = 0;
                 char* stype = CompilerState_lookup_var(self, obj, &is_ptr);
                 if (stype[0] == '\0') {
                     if (strcmp(meth,"push")!=0&&strcmp(meth,"get")!=0&&strcmp(meth,"map")!=0&&strcmp(meth,"filter")!=0&&strcmp(meth,"set")!=0&&strcmp(meth,"has")!=0&&strcmp(meth,"send")!=0&&strcmp(meth,"recv")!=0&&strcmp(meth,"concat")!=0&&strcmp(meth,"alloc")!=0&&strcmp(meth,"save")!=0&&strcmp(meth,"restore")!=0&&strcmp(meth,"reset")!=0&&strcmp(meth,"ensure")!=0&&strcmp(meth,"write_exec")!=0) { fprintf(out, "%s", obj); i++; continue; }
@@ -910,10 +919,10 @@ fn compile_sdp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
             execvp("clang", av);
         } else if (strcmp(target_arch, "native") != 0) {
             char tgt[128]; snprintf(tgt, sizeof(tgt), "%s-linux-gnu", target_arch);
-            char* av[15] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-target", tgt, "-Wno-everything", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            char* av[16] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-target", tgt, "-Wno-everything", "-pthread", "-lm", "-ldl", "-x", "c", ir_file, "-o", output_bin, 0 };
             execvp("clang", av);
         } else {
-            char* av[17] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-DNDEBUG", "-fno-plt", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            char* av[18] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-DNDEBUG", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-pthread", "-lm", "-ldl", "-x", "c", ir_file, "-o", output_bin, 0 };
             execvp("clang", av);
         }
         _exit(127);
@@ -1101,7 +1110,7 @@ fn run_repl(void) {
             fclose(tmp);
             compiled = compile_sdp_file(r_src, r_bin, "native", false, false);
         }
-        if (compiled) system(r_bin);
+        if (compiled) { char* _rv[] = { r_bin, 0 }; sdp_exec_argv(_rv, 0); }
         remove(r_src); remove(r_bin);
     }
 }
@@ -1301,6 +1310,23 @@ fn main(argc: int, argv: char**) -> int {
     if (strcmp(argv[1], "swp2") == 0) return swp2_cli(argc - 1, argv + 1);
     if (strcmp(argv[1], "swp2-plus-test") == 0) return swp2_plus_selftest();
     if (strcmp(argv[1], "swp2-net-test") == 0) return swp2_net_selftest();
+if (strcmp(argv[1], "swp3") == 0) return swp3_cli(argc - 1, argv + 1);
+if (strcmp(argv[1], "opt-test") == 0) return opt_max_selftest();
+if (strcmp(argv[1], "wsod3-test") == 0) return wsod3_selftest();
+if (strcmp(argv[1], "wsod3-rekey") == 0 && argc >= 5) return wsod3_rekey_file(argv[2], argv[3], argv[4], argc >= 6 ? (uint32_t)strtoul(argv[5], 0, 0) : 3u);
+if (strcmp(argv[1], "doctor") == 0) return sdp_v3_doctor();
+if (strcmp(argv[1], "audit") == 0 && argc >= 3) return sdp_v3_audit_file(argv[2]);
+if (strcmp(argv[1], "bench-crypto") == 0) return sdp_v3_bench_crypto();
+if (strcmp(argv[1], "matrix-test") == 0) return sdp_v3_matrix_test();
+if (strcmp(argv[1], "build-cached") == 0 && argc >= 3) return sdp_v3_build_cached(argv[2], argc >= 4 ? argv[3] : "./app", argc >= 5 ? argv[4] : "native");
+if (strcmp(argv[1], "selftest-all") == 0) return sdp_v3_selftest_all();
+if (strcmp(argv[1], "websod4-test") == 0) return ws4_selftest();
+if (strcmp(argv[1], "swp4-test") == 0) return swp4_selftest();
+if (strcmp(argv[1], "hyper-test") == 0) return hyper_selftest();
+if (strcmp(argv[1], "hyper-bench") == 0) return hyper_bench();
+if (strcmp(argv[1], "sdp4-test") == 0) return sdp_v4_selftest();
+if (strcmp(argv[1], "all-arch-opt-test") == 0) return uopt_all_arch_selftest();
+if (strcmp(argv[1], "build-fast") == 0 && argc >= 3) return sdp_v4_build_fast(argv[2], argc >= 4 ? argv[3] : "./app");
     if (strcmp(argv[1], "tutorial") == 0) { printf("See TUTORIAL.md for the full SodiumPlus & WebSod guide.\n"); return 0; }
     if (strcmp(argv[1], "fmt") == 0 && argc >= 3) return sdp_fmt_file(argv[2]);
     if (strcmp(argv[1], "doc") == 0 && argc >= 3) return sdp_doc_file(argv[2]);
@@ -1385,7 +1411,7 @@ fn main(argc: int, argv: char**) -> int {
     }
     if (strcmp(argv[1], "bench") == 0 && argc >= 3) {
         int64_t t0 = time_now_ms(); native_compile_file(argv[2], "./.sdp_b", "native"); int64_t t1 = time_now_ms();
-        int64_t r0 = time_now_ms(); system("./.sdp_b"); int64_t r1 = time_now_ms();
+        int64_t r0 = time_now_ms(); char* _bv[] = { "./.sdp_b", 0 }; sdp_exec_argv(_bv, 0); int64_t r1 = time_now_ms();
         struct stat st; stat("./.sdp_b", &st);
         printf("[bench sodiumplus-native] compile: %lld ms | run: %lld ms | size: %lld bytes\n", (long long)(t1-t0), (long long)(r1-r0), (long long)st.st_size);
         remove("./.sdp_b"); return 0;
@@ -1425,7 +1451,7 @@ fn main(argc: int, argv: char**) -> int {
         if (getenv("PREFIX")) snprintf(tbin, sizeof(tbin), "%s/tmp/sdp_test_runner", pfx);
         else snprintf(tbin, sizeof(tbin), "/tmp/sdp_test_runner");
         if (!compile_sdp_file(target, tbin, "native", false, true)) return 1;
-        int rc = system(tbin); remove(tbin); return rc;
+        char* _tv[] = { tbin, 0 }; int rc = sdp_exec_argv(_tv, 0); remove(tbin); return rc;
     }
 
     if (strcmp(argv[1], "run") == 0) {
@@ -1439,10 +1465,10 @@ fn main(argc: int, argv: char**) -> int {
             if (strstr(probe, "#include") || strstr(probe, "struct ") || strstr(probe, "sdp_std")) has_c_inc = true;
         }
         if (!has_c_inc && native_compile_file(target, out_path, "native")) {
-            return system(out_path);
-        }
-        if (!compile_sdp_file(target, out_path, "native", false, false)) return 1;
-        return system(out_path);
+            char* _r1[] = { out_path, 0 }; return sdp_exec_argv(_r1, 0);
+            }
+            if (!compile_sdp_file(target, out_path, "native", false, false)) return 1;
+            char* _r2[] = { out_path, 0 }; return sdp_exec_argv(_r2, 0);
     }
 
     char stem[256]; get_stem(argv[1], stem, sizeof(stem));
