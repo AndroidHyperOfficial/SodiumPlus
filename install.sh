@@ -51,7 +51,7 @@ ___PY_IMP_HOME___
 echo "==> Building sodiumplus..."
 if [ ! -x "./sodiumplus" ]; then
     CC=$(command -v clang || command -v gcc)
-    "$CC" -O3 -Wno-everything bootstrap.c -pthread -lm -o sodiumplus
+    "$CC" -O3 -Wno-everything bootstrap.c -pthread -lm -ldl -o sodiumplus
 fi
 timeout 90 ./sodiumplus sodiumplus.sdp -o sodiumplus_new
 mv -f sodiumplus_new sodiumplus
