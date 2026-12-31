@@ -1,7 +1,20 @@
-# Ignore everything by default (blocks all dumps, binaries, keys, backups, subdirs)
+# Ignore everything by default (blocks dumps, binaries, keys, backups, temp files)
 *
 
-# Allow only root-level .sdp files, README.md, and .gitignore
+# Allow source & docs
 !*.sdp
 !README.md
+!TUTORIAL.md
 !.gitignore
+!LICENSE
+!LICENSE-EXCEPTION
+!bootstrap.c
+!install.sh
+
+# Allow VS Code config & extension
+!.vscode/
+!.vscode/tasks.json
+!sodiumplus-vscode/
+!sodiumplus-vscode/package.json
+!sodiumplus-vscode/syntaxes/
+!sodiumplus-vscode/syntaxes/sdp.tmLanguage.json

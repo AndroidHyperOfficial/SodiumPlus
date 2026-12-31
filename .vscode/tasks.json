@@ -1,0 +1,8 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "SodiumPlus: Build", "type": "shell", "command": "./sodiumplus ${file} -o ${fileDirname}/${fileBasenameNoExtension}" },
+    { "label": "SodiumPlus: Run", "type": "shell", "command": "./sodiumplus run ${file}" },
+    { "label": "WebSod: Self-Test", "type": "shell", "command": "./sodiumplus websod selftest && ./sodiumplus websod sandbox-test" }
+  ]
+}

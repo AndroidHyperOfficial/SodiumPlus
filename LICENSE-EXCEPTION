@@ -1,0 +1,24 @@
+SODIUMPLUS RUNTIME AND OUTPUT EXCEPTION (GPL-3.0)
+
+Version 1.0
+
+As a special exception to the GNU General Public License version 3 (GPL-3.0),
+the copyright holders of SodiumPlus grant you permission to propagate
+"Target Code" (compiled executables, shared libraries, bare-metal flat
+binaries, Android APKs, Windows PE32+ files, WebSod .wsod containers,
+and embedded runtime/standard-library code produced by compiling or running
+your own source files with SodiumPlus) under ANY license of your choice,
+including proprietary, closed-source, and commercial licenses, without
+requiring your own application source code to be licensed under GPL-3.0.
+
+This exception applies provided that:
+1. You do not redistribute modified versions of the SodiumPlus compiler,
+   NativeVM, or WebSod source files themselves under a non-GPL license
+   (any changes to SodiumPlus's own source files remain governed by GPL-3.0).
+2. You comply with GPL-3.0 for any distribution of the SodiumPlus
+   toolchain itself.
+
+Covered compiler outputs and runtime components include, without limitation:
+- Generated machine code and executable headers (ELF, PE32+, Mach-O, Hunk, APK, flat binary)
+- Embedded runtime code from sdp_std.sdp, nativevm*.sdp, websod*.sdp, sdp_ndk.sdp, and spm.sdp
+- Encrypted or unencrypted .ws / .wsod payloads and embedded bytecode
