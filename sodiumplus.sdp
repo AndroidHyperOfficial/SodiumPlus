@@ -910,10 +910,10 @@ fn compile_sdp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
             execvp("clang", av);
         } else if (strcmp(target_arch, "native") != 0) {
             char tgt[128]; snprintf(tgt, sizeof(tgt), "%s-linux-gnu", target_arch);
-            char* av[14] = { "clang", "-O3", "-ferror-limit=1000", "-target", tgt, "-Wno-everything", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            char* av[15] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-target", tgt, "-Wno-everything", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
             execvp("clang", av);
         } else {
-            char* av[16] = { "clang", "-O3", "-ferror-limit=1000", "-DNDEBUG", "-fno-plt", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
+            char* av[17] = { "clang", "-D_GNU_SOURCE", "-O3", "-ferror-limit=1000", "-DNDEBUG", "-fno-plt", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-pthread", "-lm", "-x", "c", ir_file, "-o", output_bin, 0 };
             execvp("clang", av);
         }
         _exit(127);
