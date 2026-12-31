@@ -1,5 +1,5 @@
 // SodiumPlus 1.0 Bootstrap Compiler (generated from sodiumplus.sdp + modules)
-// Build: clang -O3 -Wno-everything bootstrap.c -pthread -lm -o sodiumplus
+// Build: clang -D_GNU_SOURCE -O3 -Wno-everything bootstrap.c -pthread -lm -o sodiumplus
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6968,8 +6968,8 @@ fprintf (out ,"    return 0;\n\x7d\n");
 fclose (out );
 char cmd [1024 ];
 if(check_only )snprintf (cmd ,sizeof (cmd ),"clang -fsyntax-only -Wno-everything \"%s\"",ir_file );
-else if(strcmp (target_arch ,"native")!=0 )snprintf (cmd ,sizeof (cmd ),"clang -O3 -target %s-linux-gnu -Wno-everything -pthread -lm \"%s\" -o \"%s\"",target_arch ,ir_file ,output_bin );
-else snprintf (cmd ,sizeof (cmd ),"clang -O3 -Wno-everything -pthread -lm \"%s\" -o \"%s\"",ir_file ,output_bin );
+else if(strcmp (target_arch ,"native")!=0 )snprintf (cmd ,sizeof (cmd ),"clang -D_GNU_SOURCE -O3 -target %s-linux-gnu -Wno-everything -pthread -lm \"%s\" -o \"%s\"",target_arch ,ir_file ,output_bin );
+else snprintf (cmd ,sizeof (cmd ),"clang -D_GNU_SOURCE -O3 -Wno-everything -pthread -lm \"%s\" -o \"%s\"",ir_file ,output_bin );
 int rc =system (cmd );
 remove (ir_file );
 free (toks );
